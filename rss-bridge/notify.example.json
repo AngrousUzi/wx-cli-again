@@ -1,0 +1,9 @@
+{
+  "self": "wxid_me",
+  "self_names": ["Andy", "安迪"],
+  "chats": [
+    {"match": "张三"},
+    {"match": "wxid_abc", "content": false},
+    {"match": "家庭群", "mention_only": true}
+  ]
+}

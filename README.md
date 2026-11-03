@@ -428,3 +428,9 @@ macOS 取钥依赖本机 Terminal 的 `task_for_pid` / 调试能力，**与是�
 ## 免责声明
 
 本工具仅用于学习和研究目的，用于解密**自己的**微信数据。请遵守相关法律法规，不得用于未经授权的数据访问。
+
+
+## Bridges
+
+The `rss-bridge/` folder holds sibling daemons that run on top of `wx`: the Obsidian RSS bridge and `wx-notify`, which pushes website notifications for tracked chats.
+Setup for wx-notify: [rss-bridge/README.md#wx-notify](rss-bridge/README.md#wx-notify).

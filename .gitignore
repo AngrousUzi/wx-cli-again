@@ -36,3 +36,4 @@ find_all_keys_macos
 /foodie
 /zodiac
 rss-bridge/.env
+rss-bridge/notify.json

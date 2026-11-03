@@ -4,8 +4,8 @@
 # The checkout is the only source of truth. The systemd unit, the GNOME
 # autostart entries and wx-login-tap.py are symlinks into it, every `wx` on
 # PATH resolves to ~/.cargo/bin/wx, and this script rebuilds and restarts
-# whatever still runs old code. It also installs itself as the checkout's
-# post-merge hook, so `git pull` deploys (skip once: WX_NO_DEPLOY=1 git pull).
+# whatever still runs old code (wx daemon, wx-rss-bridge, wx-notify). It also installs
+# itself as the checkout's post-merge hook, so `git pull` deploys (skip once: WX_NO_DEPLOY=1 git pull).
 #
 #   rss-bridge/deploy.sh            deploy: build, link, restart what is stale
 #   rss-bridge/deploy.sh --pull     git pull --ff-only first, then deploy
@@ -27,6 +27,7 @@ HOOK_MARK="wx-cli deploy hook"
 # runtime path|file in the checkout
 LINKS=(
   "$HOME/.config/systemd/user/$UNIT|$BRIDGE/$UNIT"
+  "$HOME/.config/systemd/user/wx-notify.service|$BRIDGE/wx-notify.service"
   "$HOME/.config/autostart/wechat.desktop|$BRIDGE/autostart/wechat.desktop"
   "$HOME/.config/autostart/wx-login-tap.desktop|$BRIDGE/autostart/wx-login-tap.desktop"
   "$HOME/.local/bin/wx-login-tap.py|$BRIDGE/autostart/wx-login-tap.py"
@@ -196,37 +197,45 @@ if [ $mode = deploy ]; then
   fi
 fi
 
-# ── bridge service ────────────────────────────────────────────────────────────
-section "$UNIT"
-if [ "$(systemctl --user show -p NeedDaemonReload --value "$UNIT")" = yes ]; then
-  if [ $mode = check ]; then stale "unit file changed on disk, systemd still has the old one"
-  else systemctl --user daemon-reload && fixed "systemctl --user daemon-reload"; fi
-fi
-if [ $mode = deploy ]; then
-  systemctl --user is-enabled -q "$UNIT" 2>/dev/null || { systemctl --user enable "$UNIT" && fixed "enabled"; }
-elif ! systemctl --user is-enabled -q "$UNIT" 2>/dev/null; then
-  stale "not enabled (will not start at boot)"
-fi
-[ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" = yes ] \
-  || stale "linger is off (the bridge stops at logout); fix with: loginctl enable-linger $USER"
-main_pid=$(systemctl --user show -p MainPID --value "$UNIT")
-bridge_stale=0
-if [ "${main_pid:-0}" -gt 0 ]; then
-  started=$(( $(date +%s) - $(ps -o etimes= -p "$main_pid" | tr -d ' ') ))
-  changed=$({ stat -L -c '%Y %n' "$BRIDGE/bridge.py" "$BRIDGE/$UNIT" "$BRIDGE/.env" 2>/dev/null || true; } | sort -n | tail -1)
-  if [ "${changed%% *}" -gt "$started" ]; then
-    bridge_stale=1
-    [ $mode = check ] && stale "running since $(date -d "@$started" '+%F %T'), before ${changed#* } changed"
-  else
-    ok "PID $main_pid started after its last code/config change"
+# ── systemd user services ─────────────────────────────────────────────────────
+# service_section UNIT FILE...: unit is enabled, loaded, running, and started
+# after the last change of any listed file (mtime) - otherwise it is restarted.
+service_section() {
+  local unit=$1; shift
+  local main_pid started changed f stale_run=0
+  section "$unit"
+  if [ "$(systemctl --user show -p NeedDaemonReload --value "$unit")" = yes ]; then
+    if [ $mode = check ]; then stale "unit file changed on disk, systemd still has the old one"
+    else systemctl --user daemon-reload && fixed "systemctl --user daemon-reload"; fi
   fi
-else
-  bridge_stale=1
-  [ $mode = check ] && stale "not running"
-fi
-if [ $mode = deploy ] && { [ $bridge_stale = 1 ] || [ $force_restart = 1 ]; }; then
-  systemctl --user restart "$UNIT" && fixed "restarted"
-fi
+  if [ $mode = deploy ]; then
+    systemctl --user is-enabled -q "$unit" 2>/dev/null || { systemctl --user enable "$unit" && fixed "enabled"; }
+  elif ! systemctl --user is-enabled -q "$unit" 2>/dev/null; then
+    stale "not enabled (will not start at boot)"
+  fi
+  [ "$(loginctl show-user "$USER" -p Linger --value 2>/dev/null)" = yes ]     || stale "linger is off (the service stops at logout); fix with: loginctl enable-linger $USER"
+  main_pid=$(systemctl --user show -p MainPID --value "$unit")
+  if [ "${main_pid:-0}" -gt 0 ]; then
+    started=$(( $(date +%s) - $(ps -o etimes= -p "$main_pid" | tr -d ' ') ))
+    changed=$({ stat -L -c '%Y %n' "$@" 2>/dev/null || true; } | sort -n | tail -1)
+    if [ "${changed%% *}" -gt "$started" ]; then
+      stale_run=1
+      [ $mode = check ] && stale "running since $(date -d "@$started" '+%F %T'), before ${changed#* } changed"
+    else
+      ok "PID $main_pid started after its last code/config change"
+    fi
+  else
+    stale_run=1
+    [ $mode = check ] && stale "not running"
+  fi
+  if [ $mode = deploy ] && { [ $stale_run = 1 ] || [ $force_restart = 1 ]; }; then
+    systemctl --user restart "$unit" && fixed "restarted"
+  fi
+  return 0
+}
+
+service_section "$UNIT" "$BRIDGE/bridge.py" "$BRIDGE/.env" "$BRIDGE/$UNIT"
+service_section wx-notify.service "$BRIDGE/notify.py" "$BRIDGE/bridge.py" "$BRIDGE/.env"   "$BRIDGE/notify.json" "$BRIDGE/wx-notify.service"
 
 # ── git hook: pull = deploy ───────────────────────────────────────────────────
 section "post-merge hook"

@@ -156,3 +156,79 @@ mice get through, with pointer acceleration applied. Verified 2026-10-11: quit +
 relaunch logs in with one click. The probe/target assume the 1920x1080 panel
 and the login window in the top-left corner; pass `--probe X Y --target X Y`
 otherwise. It does nothing while the screen is locked.
+
+
+## wx-notify
+
+`notify.py` pushes a website notification whenever a tracked contact or group sends a message.
+
+```
+wx watch --json --interval 1500     (child process, prints one JSON array per poll cycle with new messages)
+        |
+        v
+notify.py   drop own messages -> match rules -> one push per chat
+        |
+        v
+POST {SITE_URL}/notification/push   (Authorization: Bearer <token from the service key>)
+```
+
+`wx watch` keeps its own baseline in `~/.wx-cli/watch_state.json`, so a restart does not replay old messages. If the child exits, `notify.py` restarts it with exponential backoff. A failed push is logged and its batch dropped (no retry queue).
+
+### Rules file
+
+`notify.json` beside the script (copy `notify.example.json`; it is git-ignored). Path override: `NOTIFY_RULES`. The file is re-read when its mtime changes, so edits need no restart; a parse error is logged and the previous rules stay.
+
+```json
+{
+  "self": "wxid_me",
+  "self_names": ["Andy", "安迪"],
+  "chats": [
+    {"match": "张三"},
+    {"match": "wxid_abc", "content": false},
+    {"match": "家庭群", "mention_only": true}
+  ]
+}
+```
+
+- `self` (optional): your own wx username. Group messages whose `sender_username` equals it are dropped. Without it nothing is dropped in groups.
+- `self_names` (optional): display names used for @-mention detection (`@Andy` anywhere in the message text).
+- `chats[].match`: compared exactly against the chat `username` (`wxid_...`, `...@chatroom`) first, then the display name (`chat`).
+- `chats[].content` (default `true`): `false` sends only the title and `N 条新消息`.
+- `chats[].mention_only` (default `false`): for groups, notify only when the message contains `@<one of self_names>`. Without `self_names` such a rule never fires (`--check` warns).
+- In 1:1 chats, messages you sent yourself are dropped (wx fills `sender` only for them).
+
+One push per chat per poll cycle: `title` is the chat name, `content` is the message texts joined by newlines (groups: `sender: text`), truncated to `NOTIFY_MAX_CONTENT` characters with `…`, `tag` is `wx:<username>`.
+
+### Configuration
+
+Read from `.env` (real environment wins). Also uses `WX_BIN` and `AUTH_TOKEN_URL` as described above.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `SITE_URL` | `https://xxxxxxyz.xyz` | origin; push url is `{SITE_URL}/notification/push` |
+| `NOTIFY_SERVICE_KEY` | required | `xyzk_...` key with scope `notification:push` |
+| `AUTH_TOKEN_URL` | `{SITE_URL}/auth/token` | token exchange; set empty for no auth |
+| `NOTIFY_RULES` | `notify.json` | rules file path |
+| `WX_BIN` | `wx` | wx binary |
+| `WATCH_INTERVAL_MS` | `1500` | `wx watch --interval` |
+| `NOTIFY_MAX_CONTENT` | `400` | max characters of content |
+
+### Setup
+
+1. Mint a service key with scope `notification:push` at `/auth/account.html`, put it in `.env` as `NOTIFY_SERVICE_KEY`.
+2. `cp notify.example.json notify.json` and edit the chats.
+3. `python notify.py --check`, then `python notify.py --test-push "hello"`.
+4. `rss-bridge/deploy.sh` links and enables the systemd user unit `wx-notify.service` (restarted when `notify.py`, `bridge.py`, `.env`, `notify.json` or the unit change).
+
+### Modes
+
+```
+python notify.py                     daemon
+python notify.py --dry-run           daemon, prints the pushes instead of sending them
+python notify.py --test-push "text"  one push titled "wx-notify"; exit 1 on failure
+python notify.py --check             validate config and rules, print the rule list; exit 1 on problems
+```
+
+### Privacy
+
+The website stores each notification's title and content in its `notification_logs` table, so the text of messages from tracked chats ends up on the server. Use `"content": false` for chats whose text should stay local.
