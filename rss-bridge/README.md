@@ -144,18 +144,83 @@ holds the pieces that close that gap; `deploy.sh` symlinks them into place:
   (GDM auto-login is already on for the user).
 - `wx-login-tap.desktop` → `~/.config/autostart/`: 10 s later runs
   `~/.local/bin/wx-login-tap.py --max-wait 240`.
-- `wx-login-tap.py` → `~/.local/bin/`: screenshots every 3 s (gnome-screenshot),
-  waits for button green at (150, 320), then steers a virtual relative mouse
-  (uinput, via passwordless `sudo -n`) onto the button center (205, 327) in a
-  closed loop (cursor found by diffing screenshots with/without pointer) and
-  clicks. Needs `python3-evdev`, `python3-pil`, `gnome-screenshot`.
+- `wx-login-tap.py` → `~/.local/bin/`: watches until WeChat is logged in, clicks
+  进入微信 when it shows, and uploads the QR code to the website's transfer
+  service when a QR login is needed. Needs `python3-pil`, `python3-evdev`,
+  `python3-gi` (for the quiet screenshots; optional) and `gnome-screenshot`
+  (fallback).
+
+```
+every 3 s (10 s once waiting on a human)
+  focused-window shot ──── >= 600 px wide ──> logged in, exit 0
+        │ < 600 px (login window) / no shot
+        v
+  full-screen shot ─── (150,320) green ──> steer virtual mouse onto (205,327), click
+        │ not green
+        v
+  45 s after start / last click ──> upload login window (or top-left 520x640 crop)
+                                    to {SITE_URL}/transfer, keep watching up to 30 min
+```
+
+**Screenshots.** Both shots go through GNOME Shell's own D-Bus service
+(`org.gnome.Shell.Screenshot`: `Screenshot` for the full screen, `ScreenshotWindow`
+for the focused window) with flash off, so there is no shutter sound and no screen
+flash. gnome-shell only answers callers that own an allow-listed bus name, so the
+script owns `org.gnome.Screenshot` on the session bus first. If `python3-gi` is
+missing or that fails, it falls back to `gnome-screenshot -f` (shutter + flash)
+for the rest of the run, and the focused-window check is unavailable.
+
+**Logged-in detection.** The focused-window shot comes back at the window's own
+size: the main window is far wider than 600 px (1854x524 on this host), the login
+window (QR code or 进入微信) about 410 px. So the script exits as soon as WeChat is
+logged in, whether by its click or by a QR scan on the phone. This assumes WeChat
+holds keyboard focus, which holds on this unattended host where WeChat is the only
+autostarted app; a wide focused window does not count while the button is showing.
+Window introspection (`org.gnome.Shell.Introspect.GetWindows`) is not an option:
+GNOME 46 answers it with AccessDenied and has no `introspect` gsettings key.
+Without the focused-window shot the old rule applies: done once the button is gone
+after a click.
+
+**QR upload.** When WeChat is not logged in and shows no button 45 s after start
+(or after the last click), or the button stays green after 3 clicks, the script
+POSTs a PNG to `{SITE_URL}/transfer/api/items` (multipart `file` +
+`ttl_seconds`): the login-sized focused-window shot, else the top-left `--crop` of
+the full screen. The transfer service nudges your other devices, so open
+`/transfer/` on the phone and scan the QR from there. It re-uploads when the
+picture changes (the QR refreshed) or every 5 minutes, never more often than every
+20 s, and keeps watching until 30 min after start (only with the focused-window
+check; without it a scan cannot be noticed, so `--max-wait` stays the limit), then
+exits 1 after one last upload. Config in `rss-bridge/.env` (real environment variables win):
+
+| key | meaning |
+|---|---|
+| `TRANSFER_SERVICE_KEY` | `xyzk_…` service key with scope `transfer:upload`, minted at `/auth/account.html`. Unset or empty: no uploads, everything else still runs |
+| `TRANSFER_TTL_SECONDS` | lifetime of an uploaded screenshot. Default 1800 |
+| `SITE_URL` | website origin. Default `https://xxxxxxyz.xyz` (shared with wx-notify) |
+
+Flags (defaults in brackets): `--max-wait` [180; the autostart entry passes 240]
+seconds before giving up while nothing looks wrong, `--qr-wait` [1800] seconds after
+start to keep watching once a QR or problem shows, `--grace` [45], `--interval`
+[3], `--reupload` [300; 0 = only on change], `--crop W H` [520 640; 0 0 = full
+screen], `--probe X Y` [150 320], `--target X Y` [205 327].
+
+On-host checks, from a shell in the desktop session or over ssh (the session bus
+at `/run/user/$UID/bus` is found by default):
+
+```
+~/.local/bin/wx-login-tap.py --status       # quiet backend (name owned? Screenshot / ScreenshotWindow ok + size),
+                                            # logged-in verdict, probe pixel colour, uploader configured; no click, no upload
+~/.local/bin/wx-login-tap.py --upload-now   # upload one shot labelled "test", print the HTTP answer; exit 0 on success
+```
 
 Why a mouse and a closed loop: mutter on this session drops uinput touchscreens
 and keyboards (libinput sees them, the shell never reacts) and only relative
-mice get through, with pointer acceleration applied. Verified 2026-10-11: quit +
-relaunch logs in with one click. The probe/target assume the 1920x1080 panel
-and the login window in the top-left corner; pass `--probe X Y --target X Y`
-otherwise. It does nothing while the screen is locked.
+mice get through, with pointer acceleration applied. The virtual mouse runs as
+root through passwordless `sudo -n`; the cursor is found by diffing shots with
+and without the pointer. Verified 2026-10-11: quit + relaunch logs in with one
+click. The probe/target assume the 1920x1080 panel and the login window in the
+top-left corner; pass `--probe X Y --target X Y` otherwise. It does nothing while
+the screen is locked.
 
 
 ## wx-notify
