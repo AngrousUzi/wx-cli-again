@@ -189,8 +189,10 @@ if [ $mode = deploy ]; then
   if [ -n "$daemon_exe" ] && { [ $daemon_stale = 1 ] || [ $bin_changed = 1 ] || [ $force_restart = 1 ]; }; then
     "$BIN" daemon stop && fixed "stopped PID $daemon_pid ($daemon_exe)"
   fi
-  # starts the daemon from $BIN if needed and proves the deployed wx can read WeChat
-  if out=$(timeout 120 "$BIN" biz-articles --json -n 1 2>&1 >/dev/null); then
+  # starts the daemon from $BIN if needed and proves the deployed wx can read WeChat.
+  # 9>&-: the daemon it may spawn must not inherit the deploy lock (fd 9), or the
+  # lock stays held for the daemon's lifetime and every later deploy waits 900 s.
+  if out=$(timeout 120 "$BIN" biz-articles --json -n 1 2>&1 >/dev/null 9>&-); then
     ok "wx biz-articles answers ($("$BIN" daemon status | head -1))"
   else
     note "wx biz-articles failed; WeChat logged in? keys? $(printf '%s' "$out" | tail -1)"
