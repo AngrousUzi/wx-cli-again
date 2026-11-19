@@ -150,6 +150,7 @@ class ChatRule:
     match: str
     content: bool = True
     mention_only: bool = False
+    name: str = ""  # push title override (the annotated name); empty = wx's display name
 
 
 @dataclass(frozen=True)
@@ -183,7 +184,10 @@ def parse_rules(data) -> Rules:
         mention_only = c.get("mention_only", False)
         if not isinstance(content, bool) or not isinstance(mention_only, bool):
             raise ValueError('chats[%d]: "content" and "mention_only" must be booleans' % i)
-        rules.append(ChatRule(match.strip(), content, mention_only))
+        name = c.get("name", "")
+        if not isinstance(name, str):
+            raise ValueError('chats[%d]: "name" must be a string' % i)
+        rules.append(ChatRule(match.strip(), content, mention_only, name.strip()))
     return Rules(self_user.strip(), tuple(n.strip() for n in names if n.strip()), tuple(rules))
 
 
@@ -197,8 +201,9 @@ def rules_warnings(rules: Rules) -> List[str]:
 
 
 def describe_rule(r: ChatRule) -> str:
-    return "%s  [%s%s]" % (r.match, "title+content" if r.content else "title only",
-                           ", mention_only" if r.mention_only else "")
+    return "%s%s  [%s%s]" % (r.match, " (%s)" % r.name if r.name else "",
+                             "title+content" if r.content else "title only",
+                             ", mention_only" if r.mention_only else "")
 
 
 def _s(value) -> str:
@@ -275,7 +280,7 @@ def build_payloads(messages: list, rules: Rules, max_content: int = 400) -> List
             content = "%d 条新消息" % len(msgs)
         payloads.append({
             "notification_type": "wx",
-            "title": _s(msgs[0].get("chat")) or username,
+            "title": rule.name or _s(msgs[0].get("chat")) or username,
             "content": content,
             "tag": "wx:" + username,
             "silent": False,
