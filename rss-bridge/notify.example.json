@@ -3,7 +3,7 @@
   "self_names": ["Andy", "安迪"],
   "chats": [
     {"match": "张三"},
-    {"match": "wxid_abc", "name": "李四(备注)", "content": false},
+    {"match": "wxid_abc", "content": false},
     {"match": "家庭群", "mention_only": true}
   ]
 }

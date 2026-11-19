@@ -181,9 +181,3 @@ class ConfigAndStoreTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-def test_rule_name_overrides_title():
-    rules = notify.parse_rules({"chats": [{"match": "wxid_x", "name": "李四"}]})
-    msgs = [{"username": "wxid_x", "chat": "wxid_x", "content": "hi", "sender": "", "is_group": False}]
-    assert notify.build_payloads(msgs, rules)[0]["title"] == "李四"
