@@ -72,6 +72,7 @@ async fn handle_connection_unix(
         }
     };
 
+    refresh_names_if_contacts_changed(&db, &names).await;
     let resp = dispatch(req, &db, &names).await;
     writer.write_all(resp.to_json_line()?.as_bytes()).await?;
     Ok(())
@@ -128,9 +129,57 @@ async fn handle_connection_windows(
         }
     };
 
+    refresh_names_if_contacts_changed(&db, &names).await;
     let resp = dispatch(req, &db, &names).await;
     writer.write_all(resp.to_json_line()?.as_bytes()).await?;
     Ok(())
+}
+
+/// contact.db 解密副本的 mtime（秒）；0 = 尚未记录。
+static CONTACT_MTIME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 上次检查 contact.db 的时刻（unix 秒），限制为每 30 秒一次。
+static CONTACT_CHECKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Names 只在启动/ReloadConfig 时构建，之后新加的联系人（备注、昵称）永远解析不到，
+/// 会话标题退化成原始 wxid。这里在 contact.db 的解密副本变新后重建 Names，
+/// 保留已有的 msg_db_keys。
+async fn refresh_names_if_contacts_changed(
+    db: &DbCache,
+    names: &tokio::sync::RwLock<Arc<Names>>,
+) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if now.saturating_sub(CONTACT_CHECKED.load(Relaxed)) < 30 {
+        return;
+    }
+    CONTACT_CHECKED.store(now, Relaxed);
+    let Ok(Some(path)) = db.get("contact/contact.db").await else {
+        return;
+    };
+    let mtime = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let prev = CONTACT_MTIME.swap(mtime, Relaxed);
+    if prev == 0 || prev == mtime {
+        return; // 第一次只记录基线
+    }
+    match super::query::load_names(db).await {
+        Ok(mut fresh) => {
+            let old = Arc::clone(&*names.read().await);
+            fresh.msg_db_keys = old.msg_db_keys.clone();
+            fresh.biz_msg_db_keys = old.biz_msg_db_keys.clone();
+            let n = fresh.map.len();
+            *names.write().await = Arc::new(fresh);
+            eprintln!("[server] contact.db changed, names reloaded: contacts={}", n);
+        }
+        Err(e) => eprintln!("[server] contact refresh failed: {}", e),
+    }
 }
 
 async fn dispatch(req: Request, db: &DbCache, names: &tokio::sync::RwLock<Arc<Names>>) -> Response {
