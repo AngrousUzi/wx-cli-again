@@ -194,7 +194,7 @@ exits 1 after one last upload. Config in `rss-bridge/.env` (real environment var
 
 | key | meaning |
 |---|---|
-| `TRANSFER_SERVICE_KEY` | `xyzk_…` service key with scope `transfer:upload`, minted at `/auth/account.html`. Unset or empty: no uploads, everything else still runs |
+| `TRANSFER_SERVICE_KEY` | `xyzk_…` service key with scope `transfer:add`, minted at `/auth/account.html`. Unset or empty: no uploads, everything else still runs |
 | `TRANSFER_TTL_SECONDS` | lifetime of an uploaded screenshot. Default 1800 |
 | `SITE_URL` | website origin. Default `https://xxxxxxyz.xyz` (shared with wx-notify) |
 

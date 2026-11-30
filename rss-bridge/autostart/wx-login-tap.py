@@ -50,7 +50,7 @@ mutter drops uinput touchscreens and keyboards, only relative mice get through.
     sudo wx-login-tap.py --mouse-server         (internal; reads "move dx dy" / "click" / "quit" on stdin)
 
 Upload config comes from rss-bridge/.env (real environment variables win):
-    TRANSFER_SERVICE_KEY   xyzk_... service key with scope transfer:upload; empty = no uploads
+    TRANSFER_SERVICE_KEY   xyzk_... service key with scope transfer:add; empty = no uploads
     TRANSFER_TTL_SECONDS   lifetime of an uploaded screenshot (default 1800)
     SITE_URL               website origin (default https://xxxxxxyz.xyz)
 """
