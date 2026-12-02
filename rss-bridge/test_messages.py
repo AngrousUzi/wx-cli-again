@@ -12,6 +12,7 @@ import threading
 import time
 import unittest
 import urllib.error
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -56,6 +57,49 @@ FRIEND_ROWS = [
     hrow(2000, 1, "hello", "", ""),
     hrow(2010, 2, "my reply", "", "Me"),
 ]
+FILES = "wxid_files"
+FILE_ROWS = [
+    hrow(3000, 7, "[图片] local_id=7", "", "", "image", type_code=3),
+    hrow(3010, 8, "[文件] 季度 报告.pdf (1.2 KB, pdf)", "", "", "appmsg", type_code=49, appmsg_type=6,
+         file_name="季度 报告.pdf", file_size=1234, file_ext="pdf", file_md5="0" * 32),
+    # what wx before the file_* fields printed: no attachment, no guessing from content
+    hrow(3020, 9, "[文件] old.zip (2 KB, zip)", "", "", "appmsg", type_code=49, appmsg_type=6),
+    hrow(3030, 10, "[链接] a link", "", "", "appmsg", type_code=49, appmsg_type=5, url="https://example.com/b"),
+]
+IMAGE_BYTES = b"\xff\xd8\xff\xe0" + bytes(range(256)) * 4
+FILE_BYTES = "报告内容\n".encode("utf-8") * 500
+FILE_NAME = "季度 报告 (final).pdf"
+
+
+def fake_extract(argv):
+    """Emulates `wx extract <id> -o <path> --overwrite --json` for an invented chat."""
+    import base64
+    wx_id, out = argv[1], argv[argv.index("-o") + 1]
+    payload = json.loads(base64.urlsafe_b64decode(wx_id + "=" * (-len(wx_id) % 4)))
+    mode = os.environ.get("FAKE_WX_MODE", "")
+
+    def err(text):  # wx (Rust) writes UTF-8 whatever the console code page
+        sys.stderr.buffer.write(text.encode("utf-8"))
+
+    if mode == "missing":
+        err("启动 wx-daemon...\nError: file not downloaded on this machine: 找不到 \"a.pdf\" 的本地文件\n")
+        sys.exit(1)
+    if mode == "nodat":
+        err("Error: 找不到本地 .dat（md5=abc chat=x create_time=1）— 微信可能尚未下载该附件\n")
+        sys.exit(1)
+    if mode == "ambiguous":
+        err("Error: ambiguous: 2 个本地文件都叫 \"a.pdf\"\n  且大小相同\n")
+        sys.exit(1)
+    data = IMAGE_BYTES if payload["kind"] == "image" else FILE_BYTES
+    with open(out, "wb") as f:
+        f.write(data)
+    if payload["kind"] == "image":
+        print(json.dumps({"kind": "image", "md5": "ab" * 16, "dat_path": os.environ.get("FAKE_WX_DAT", "/a/Img/ab_t.dat"),
+                          "dat_size": 99, "output": out, "output_size": len(data), "format": "jpg",
+                          "decoder": "v2"}))
+    else:
+        print(json.dumps({"kind": "file", "name": FILE_NAME, "source_path": "/a/msg/file/2026-12/x.pdf",
+                          "output": out, "output_size": len(data), "matched_by": "md5", "md5": "cd" * 16}))
 
 
 def history_doc(username, chat, chat_type, rows):
@@ -67,7 +111,8 @@ def fake_history(argv):
     """Emulates the measured cursor semantics: exclusive, newest -n of the window."""
     chat = argv[1]
     n = int(argv[argv.index("-n") + 1])
-    rows = {GROUP: ("Family", "group", GROUP_ROWS), FRIEND: ("Alice", "private", FRIEND_ROWS)}.get(chat)
+    rows = {GROUP: ("Family", "group", GROUP_ROWS), FRIEND: ("Alice", "private", FRIEND_ROWS),
+            FILES: ("Files", "private", FILE_ROWS)}.get(chat)
     if rows is None:
         sys.stderr.write("chat not found: %s\n" % chat)
         sys.exit(1)
@@ -104,6 +149,8 @@ elif cmd == "contacts":
     print(json.dumps(t.CONTACTS))
 elif cmd == "history":
     t.fake_history(argv)
+elif cmd == "extract":
+    t.fake_extract(argv)
 elif cmd == "search":
     print(json.dumps({"count": 3, "keyword": argv[1], "meta": {}, "results": [
         {"chat": "Family", "content": "newer hit", "sender": "Bob", "source": "", "time": "", "timestamp": 1500,
@@ -154,7 +201,10 @@ class FakeServer:
             def do_POST(self):
                 body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
                 status = outer.answer_status.pop(0) if len(outer.answer_status) > 1 else outer.answer_status[0]
-                if status == 200:
+                if status == 200 and self.path.startswith("/messages/api/bridge/file"):
+                    # raw upload: bytes as received, header names lower-cased
+                    outer.answers.put((self.path, {k.lower(): v for k, v in self.headers.items()}, body))
+                elif status == 200:
                     outer.answers.put((self.path, dict(self.headers), json.loads(body.decode("utf-8"))))
                 self.send_response(status)
                 self.end_headers()
@@ -456,7 +506,7 @@ class OpsTest(Base):
         self.assertEqual(out["result"]["messages"][-1]["id"], "99")  # newest kept
 
 
-class DaemonTest(Base):
+class DaemonBase(Base):
     def start(self):
         self.server = FakeServer()
         self.cfg.messages_url = self.server.base
@@ -477,6 +527,8 @@ class DaemonTest(Base):
     def answer(self, timeout=10):
         return self.server.answers.get(timeout=timeout)
 
+
+class DaemonTest(DaemonBase):
     def test_connect_url_and_headers(self):
         self.start()
         path, headers = self.server.connects[0]
@@ -585,6 +637,279 @@ class FrameMappingTest(unittest.TestCase):
             self.assertEqual(messages.message_kind(k), k)
         self.assertEqual(messages.message_kind(49), "other")
         self.assertEqual(messages.message_kind(None), "other")
+
+
+def decode_wx_id(wx_id):
+    import base64
+    return json.loads(base64.urlsafe_b64decode(wx_id + "=" * (-len(wx_id) % 4)))
+
+
+class AttachmentMappingTest(Base):
+    def test_read_maps_image_and_file_rows(self):
+        body, _ = messages.run_op(self.cfg, {"request": "r1", "op": "read",
+                                             "params": json.dumps({"conversation": FILES})})
+        m = {x["id"]: x for x in body["result"]["messages"]}
+        self.assertEqual(m["3000:7"]["attachments"], [{"id": "image:3000:7", "kind": "image"}])
+        self.assertEqual(m["3010:8"]["attachments"],
+                         [{"id": "file:3010:8", "kind": "file", "name": "季度 报告.pdf", "size": 1234}])
+        self.assertEqual(m["3010:8"]["text"], "[文件] 季度 报告.pdf (1.2 KB, pdf)")  # content untouched
+        self.assertNotIn("attachments", m["3020:9"])  # older wx: no file_name, no guessing
+        self.assertNotIn("attachments", m["3030:10"])  # a link is not a file
+
+    def test_attachments_of_edge_rows(self):
+        f = hrow(5, 3, "", "", "", "appmsg", appmsg_type="6", file_name="  a.txt ")
+        self.assertEqual(messages.attachments_of(f), [{"id": "file:5:3", "kind": "file", "name": "a.txt"}])
+        f = hrow(5, 3, "", "", "", "appmsg", appmsg_type=6, file_name="n" * 300, file_size=True)
+        att = messages.attachments_of(f)[0]
+        self.assertEqual(len(att["name"]), 255)
+        self.assertNotIn("size", att)  # a bool is not a size
+        self.assertEqual(messages.attachments_of(hrow(5, "3", "", "", "", "image")), [])  # local_id not a number
+        self.assertEqual(messages.attachments_of(hrow(0, 3, "", "", "", "image")), [])
+        self.assertEqual(messages.attachments_of(hrow(5, 3, "", "", "", "appmsg", appmsg_type=True,
+                                                      file_name="x")), [])
+        self.assertEqual(messages.attachments_of(hrow(5, 3, "hi", "", "")), [])
+
+    def test_search_rows_carry_no_attachments(self):
+        body, _ = messages.run_op(self.cfg, {"request": "r1", "op": "search", "params": json.dumps({"query": "hit"})})
+        self.assertTrue(all("attachments" not in m for m in body["result"]["messages"]))
+        self.assertIn("image", [m["kind"] for m in body["result"]["messages"]])
+
+    def test_parse_attachment_id(self):
+        self.assertEqual(messages.parse_attachment_id("image:1796202000:42"), ("image", 1796202000, 42))
+        self.assertEqual(messages.parse_attachment_id("file:3010:0"), ("file", 3010, 0))
+        for bad in ["", None, 7, "image:1:2:3", "video:1:2", "image:-1:2", "image:1:", ":1:2", " image:1:2",
+                    "image:1:2\n", "Image:1:2", "image:١:2", "image:0:2", "image:9223372036854775808:1",
+                    "file:1:99999999999999999999", "image:1:2;x", "file:1:2/../3"]:
+            with self.assertRaises(messages.OpError) as cm:
+                messages.parse_attachment_id(bad)
+            self.assertEqual(str(cm.exception), "unknown attachment", bad)
+
+    def test_wx_attachment_id_payload(self):
+        wx_id = messages.wx_attachment_id("1@chatroom", "file", 3010, 8)
+        self.assertNotIn("=", wx_id)
+        self.assertEqual(decode_wx_id(wx_id), {"v": 1, "chat": "1@chatroom", "local_id": 8,
+                                               "create_time": 3010, "kind": "file"})
+
+    def test_wx_error_mapping(self):
+        self.assertEqual(messages.wx_error_to_reader("Error: file not downloaded on this machine: x"),
+                         "not downloaded on the source machine")
+        self.assertEqual(messages.wx_error_to_reader("Error: 找不到本地 .dat（md5=1）"),
+                         "not downloaded on the source machine")
+        self.assertEqual(messages.wx_error_to_reader("Error: message_resource.db 中找不到 chat=x 的资源行"),
+                         "not downloaded on the source machine")
+        self.assertEqual(messages.wx_error_to_reader("Error: message not found: chat=x"), "unknown attachment")
+        self.assertEqual(messages.wx_error_to_reader("Error: not a file message: chat=x"), "unknown attachment")
+        self.assertEqual(messages.wx_error_to_reader("Error: ambiguous:  two\n files"), "Error: ambiguous: two files")
+
+
+class PrepareAttachmentTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.work = tempfile.mkdtemp(dir=self.tmpdir.name)
+
+    def prepare(self, **params):
+        return messages.prepare_attachment(self.cfg, params, self.work)
+
+    def test_image_preview(self):
+        up = self.prepare(conversation=GROUP, attachment="image:1796202000:42", max_bytes=10 ** 6)
+        args = self.calls()[0]
+        self.assertEqual(args[0], "extract")
+        self.assertEqual(args[2:], ["-o", os.path.join(self.work, "body"), "--overwrite", "--json"])
+        self.assertEqual(decode_wx_id(args[1]), {"v": 1, "chat": GROUP, "local_id": 42,
+                                                 "create_time": 1796202000, "kind": "image"})
+        self.assertEqual((up.content_type, up.name, up.variant, up.size),
+                         ("image/jpeg", "image-1796202000.jpg", "preview", len(IMAGE_BYTES)))
+        with open(up.path, "rb") as f:
+            self.assertEqual(f.read(), IMAGE_BYTES)
+
+    def test_image_full_and_high_resolution_are_full(self):
+        for dat in ["/a/Img/ab.dat", "/a/Img/ab_h.dat"]:
+            os.environ["FAKE_WX_DAT"] = dat
+            try:
+                self.assertEqual(self.prepare(conversation=GROUP, attachment="image:5:1", max_bytes=10 ** 6).variant,
+                                 "full")
+            finally:
+                os.environ.pop("FAKE_WX_DAT", None)
+
+    def test_file(self):
+        up = self.prepare(conversation=FILES, attachment="file:3010:8", max_bytes=10 ** 6)
+        self.assertEqual(decode_wx_id(self.calls()[0][1])["kind"], "file")
+        self.assertEqual((up.name, up.content_type, up.variant, up.size),
+                         (FILE_NAME, "application/pdf", "full", len(FILE_BYTES)))
+
+    def test_chat_always_comes_from_the_asked_conversation(self):
+        # the wire id names no chat; whatever is asked, wx is pointed at the asked conversation only
+        self.prepare(conversation=FRIEND, attachment="file:3010:8", max_bytes=10 ** 6)
+        self.prepare(conversation="  %s " % GROUP, attachment="image:3000:7", max_bytes=10 ** 6)
+        chats = [decode_wx_id(a[1])["chat"] for a in self.calls()]
+        self.assertEqual(chats, [FRIEND, GROUP])
+
+    def test_over_size_is_refused(self):
+        with self.assertRaises(messages.OpError) as cm:
+            self.prepare(conversation=FILES, attachment="file:3010:8", max_bytes=len(FILE_BYTES) - 1)
+        self.assertEqual(str(cm.exception), "attachment too large")
+        self.prepare(conversation=FILES, attachment="file:3010:8", max_bytes=len(FILE_BYTES))  # exact fits
+
+    def test_bad_requests(self):
+        for params, error in [({"attachment": "image:1:2", "max_bytes": 5}, "conversation is required"),
+                              ({"conversation": GROUP, "attachment": "x", "max_bytes": 5}, "unknown attachment"),
+                              ({"conversation": GROUP, "attachment": "image:1:2", "max_bytes": 0},
+                               "max_bytes must be a positive number"),
+                              ({"conversation": GROUP, "attachment": "image:1:2", "max_bytes": "9"},
+                               "max_bytes must be a positive number")]:
+            with self.assertRaises(messages.OpError) as cm:
+                self.prepare(**params)
+            self.assertEqual(str(cm.exception), error)
+        self.assertEqual(self.calls(), [])  # wx never ran
+
+    def test_wx_errors_reach_the_reader_short(self):
+        for mode, error in [("missing", "not downloaded on the source machine"),
+                            ("nodat", "not downloaded on the source machine"),
+                            ("ambiguous", "Error: ambiguous: 2 个本地文件都叫 \"a.pdf\" 且大小相同")]:
+            os.environ["FAKE_WX_MODE"] = mode
+            with self.assertRaises(messages.OpError) as cm:
+                self.prepare(conversation=FILES, attachment="file:3010:8", max_bytes=10 ** 6)
+            self.assertEqual(str(cm.exception), error)
+
+
+class ServeAttachmentTest(Base):
+    """Bridge.serve_attachment with the uploads stubbed: temp directory handling."""
+
+    def setUp(self):
+        super().setUp()
+        self.bridge = messages.Bridge(self.cfg)
+        self.addCleanup(self.bridge.pool.shutdown, wait=False)
+        self.made = []
+        real = tempfile.mkdtemp
+
+        def mkdtemp(*a, **kw):
+            d = real(*a, **kw)
+            self.made.append(d)
+            return d
+
+        patcher = mock.patch.object(messages.tempfile, "mkdtemp", side_effect=mkdtemp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.uploaded = []
+        self.answers = []
+
+    def info(self, **params):
+        return {"request": "f" * 16, "op": "attachment", "params": json.dumps(params)}
+
+    def fake_post_file(self, request, up):
+        with open(up.path, "rb") as f:
+            self.uploaded.append((request, up, f.read()))
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(os.stat(os.path.dirname(up.path)).st_mode), 0o700)
+
+    def test_temp_removed_after_upload(self):
+        with mock.patch.object(self.bridge, "post_file", side_effect=self.fake_post_file), \
+                mock.patch.object(self.bridge, "post_answer", side_effect=self.answers.append):
+            self.assertTrue(self.bridge.serve_attachment(self.info(conversation=FILES, attachment="file:3010:8",
+                                                                   max_bytes=10 ** 6)))
+        self.assertEqual(len(self.uploaded), 1)
+        self.assertEqual(self.uploaded[0][2], FILE_BYTES)
+        self.assertEqual(self.answers, [])
+        self.assertEqual(len(self.made), 1)
+        self.assertFalse(os.path.exists(self.made[0]))
+
+    def test_temp_removed_after_wx_failure_and_error_answered(self):
+        os.environ["FAKE_WX_MODE"] = "missing"
+        with mock.patch.object(self.bridge, "post_file", side_effect=self.fake_post_file), \
+                mock.patch.object(self.bridge, "post_answer", side_effect=self.answers.append):
+            self.assertFalse(self.bridge.serve_attachment(self.info(conversation=FILES, attachment="file:3010:8",
+                                                                    max_bytes=10 ** 6)))
+        self.assertEqual(self.uploaded, [])
+        self.assertEqual([json.loads(a) for a in self.answers],
+                         [{"request": "f" * 16, "ok": False, "error": "not downloaded on the source machine"}])
+        self.assertFalse(os.path.exists(self.made[0]))
+
+    def test_temp_removed_after_over_size(self):
+        with mock.patch.object(self.bridge, "post_file", side_effect=self.fake_post_file), \
+                mock.patch.object(self.bridge, "post_answer", side_effect=self.answers.append):
+            self.bridge.serve_attachment(self.info(conversation=GROUP, attachment="image:1:2", max_bytes=10))
+        self.assertEqual(json.loads(self.answers[0])["error"], "attachment too large")
+        self.assertEqual(self.uploaded, [])
+        self.assertFalse(os.path.exists(self.made[0]))
+
+    def test_temp_removed_when_the_upload_fails(self):
+        err = messages.PushError("upload failed: HTTP 413 too big", 413)
+        with mock.patch.object(self.bridge, "post_file", side_effect=err), \
+                mock.patch.object(self.bridge, "post_answer", side_effect=self.answers.append):
+            self.assertFalse(self.bridge.serve_attachment(self.info(conversation=GROUP, attachment="image:1:2",
+                                                                    max_bytes=10 ** 6)))
+        self.assertEqual(json.loads(self.answers[0])["error"], "attachment too large")
+        self.assertFalse(os.path.exists(self.made[0]))
+        # 404: the reader is gone, nothing to answer; the directory still goes
+        err = messages.PushError("upload failed: HTTP 404", 404)
+        with mock.patch.object(self.bridge, "post_file", side_effect=err), \
+                mock.patch.object(self.bridge, "post_answer", side_effect=self.answers.append):
+            with self.assertRaises(messages.PushError):
+                self.bridge.serve_attachment(self.info(conversation=GROUP, attachment="image:1:2", max_bytes=10 ** 6))
+        self.assertEqual(len(self.answers), 1)
+        self.assertFalse(os.path.exists(self.made[1]))
+
+    def test_unknown_attachment_answered_without_running_wx(self):
+        with mock.patch.object(self.bridge, "post_answer", side_effect=self.answers.append):
+            self.bridge.serve_attachment(self.info(conversation=GROUP, attachment="image:1:2:../x", max_bytes=9))
+        self.assertEqual(json.loads(self.answers[0])["error"], "unknown attachment")
+        self.assertEqual(self.calls(), [])
+        self.assertFalse(os.path.exists(self.made[0]))
+
+
+class AttachmentUploadTest(DaemonBase):
+    def test_file_upload_over_the_wire(self):
+        self.start()
+        self.server.ring("0123456789abcdef", "attachment",
+                         {"conversation": FILES, "attachment": "file:3010:8", "max_bytes": 10 ** 6})
+        path, headers, body = self.answer()
+        self.assertEqual(path, "/messages/api/bridge/file?request=0123456789abcdef")
+        self.assertEqual(body, FILE_BYTES)
+        self.assertEqual(headers["content-length"], str(len(FILE_BYTES)))
+        self.assertEqual(headers["content-type"], "application/pdf")
+        self.assertEqual(headers["x-messages-name"],
+                         "%E5%AD%A3%E5%BA%A6%20%E6%8A%A5%E5%91%8A%20%28final%29.pdf")
+        self.assertEqual(urllib.parse.unquote(headers["x-messages-name"]), FILE_NAME)
+        self.assertEqual(headers["x-messages-variant"], "full")
+        self.assertEqual(headers["user-agent"], messages.USER_AGENT)
+        self.assertNotIn("transfer-encoding", headers)
+        self.assertTrue(self.server.answers.empty())  # no JSON answer besides the upload
+
+    def test_image_upload_and_error_answer(self):
+        self.start()
+        self.server.ring("1111111111111111", "attachment",
+                         {"conversation": GROUP, "attachment": "image:1796202000:42", "max_bytes": 10 ** 6})
+        path, headers, body = self.answer()
+        self.assertEqual(path, "/messages/api/bridge/file?request=1111111111111111")
+        self.assertEqual((headers["content-type"], headers["x-messages-name"], headers["x-messages-variant"]),
+                         ("image/jpeg", "image-1796202000.jpg", "preview"))
+        self.assertEqual(body, IMAGE_BYTES)
+        self.server.ring("2222222222222222", "attachment",
+                         {"conversation": GROUP, "attachment": "voice:1:2", "max_bytes": 10 ** 6})
+        path, _, body = self.answer()
+        self.assertEqual(path, "/messages/api/bridge/answer")
+        self.assertEqual(body, {"request": "2222222222222222", "ok": False, "error": "unknown attachment"})
+
+    def test_upload_401_refreshes_token_and_resends_the_whole_body(self):
+        self.cfg.auth_token_url = "http://127.0.0.1:1/token"
+        tokens = mock.Mock()
+        tokens.get.side_effect = ["tok1", "tok2"]
+        self.server = FakeServer()
+        self.cfg.messages_url = self.server.base
+        self.bridge = messages.Bridge(self.cfg)
+        self.bridge.tokens = tokens
+        self.addCleanup(self.server.close)
+        path = os.path.join(self.tmpdir.name, "up.bin")
+        with open(path, "wb") as f:
+            f.write(FILE_BYTES)
+        self.server.answer_status[:] = [401, 200]
+        self.bridge.post_file("3333333333333333", messages.Upload(path=path, size=len(FILE_BYTES),
+                                                                  content_type="text/plain", name="a b.txt",
+                                                                  variant="full"))
+        tokens.invalidate.assert_called_once()
+        _, headers, body = self.answer()
+        self.assertEqual((headers["authorization"], headers["x-messages-name"], body),
+                         ("Bearer tok2", "a%20b.txt", FILE_BYTES))
 
 
 if __name__ == "__main__":

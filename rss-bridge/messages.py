@@ -3,7 +3,9 @@
 The WeChat adapter of the website's `messages` app. It holds a Server-Sent-Events
 connection open to `{MESSAGES_URL}/api/bridge/events`; when the server rings it
 with a `messages-request` frame it runs the matching `wx` command and answers
-with one POST to `{MESSAGES_URL}/api/bridge/answer`. The server stores nothing.
+with one POST to `{MESSAGES_URL}/api/bridge/answer`. An `attachment` request is
+answered with the raw bytes in one POST to `{MESSAGES_URL}/api/bridge/file`
+instead (errors still go to the answer endpoint). The server stores nothing.
 
 Opens connections only, never listens. Standard library only.
 
@@ -14,15 +16,19 @@ Opens connections only, never listens. Standard library only.
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import json
 import logging
+import mimetypes
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -44,7 +50,10 @@ DEFAULT_SITE_URL = "https://xxxxxxyz.xyz"
 CHANNEL = "wechat"
 FRAME_TYPE = "messages-request"
 WX_TIMEOUT = 30  # seconds, per wx call
+EXTRACT_TIMEOUT = 120  # seconds, per `wx extract` (copies and hashes files of tens of MiB)
 ANSWER_TIMEOUT = 30  # seconds, per answer POST
+UPLOAD_TIMEOUT = 300  # seconds of socket inactivity, per attachment upload (tens of MiB)
+DEFAULT_MAX_ATTACHMENT = 64 * 1024 * 1024  # used only when a request names no max_bytes
 STREAM_READ_TIMEOUT = 60  # seconds; the server pings every 25 s, so 60 s of silence is dead
 WORKERS = 4  # requests answered at the same time
 MAX_QUEUED = 16  # requests waiting for a worker; beyond this a frame is dropped (the reader times out anyway)
@@ -57,9 +66,20 @@ MAX_NAME = 200
 MAX_ID = 200
 MAX_URL = 2000
 MAX_ERROR = 500
+MAX_ATTACHMENT_NAME = 255
 
 KNOWN_KINDS = frozenset("text image voice video sticker location link file card appmsg call system revoke".split())
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,128}$")
+# wire attachment id: "<kind>:<timestamp>:<local_id>" ([0-9], not \d: \d matches other digits too)
+ATTACHMENT_RE = re.compile(r"^(image|file):([0-9]{1,19}):([0-9]{1,19})$")
+INT64_MAX = 2 ** 63 - 1
+FILE_APPMSG_TYPE = 6
+IMAGE_MIME = {"jpg": "image/jpeg", "jpeg": "image/jpeg", "png": "image/png", "gif": "image/gif",
+              "webp": "image/webp", "bmp": "image/bmp", "tif": "image/tiff", "tiff": "image/tiff"}
+# wx error text that means the body is not on this machine (image: no resource row or no
+# .dat; file: no copy under msg/file whose checksum or size matches)
+NOT_DOWNLOADED_MARKERS = ("not downloaded", "找不到本地", "message_resource.db 中找不到")
+UNKNOWN_ATTACHMENT_MARKERS = ("message not found", "not a file message")
 
 
 # -- config -------------------------------------------------------------------
@@ -132,6 +152,9 @@ class Config:
     def answer_url(self) -> str:
         return self.messages_url + "/api/bridge/answer"
 
+    def file_url(self, request: str) -> str:
+        return self.messages_url + "/api/bridge/file?" + urllib.parse.urlencode({"request": request})
+
     @property
     def events_url(self) -> str:
         q = {"channel": CHANNEL, "account": self.account}
@@ -163,13 +186,13 @@ def one_line(text: str, limit: int = MAX_ERROR) -> str:
     return line[:limit]
 
 
-def run_wx(cfg: Config, args: List[str]):
+def run_wx(cfg: Config, args: List[str], timeout: int = WX_TIMEOUT):
     """Run `wx <args>`, return the parsed JSON. Raises OpError with a one-line message."""
     cmd = [cfg.wx_bin] + args
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=WX_TIMEOUT)
+        p = subprocess.run(cmd, capture_output=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise OpError("wx timed out after %d s" % WX_TIMEOUT)
+        raise OpError("wx timed out after %d s" % timeout)
     except OSError as e:
         raise OpError(one_line("cannot run wx: %s" % e))
     if p.returncode != 0:
@@ -300,12 +323,50 @@ def map_history_message(m: dict, username: str, chat_name: str, is_group: bool, 
            "conversation_name": cut(chat_name, MAX_NAME), "direction": "out" if out_dir else "in",
            "from": frm, "sent_at": rfc3339(ts), "kind": message_kind(m.get("type_id"))}
     _common(m, out)
+    atts = attachments_of(m)
+    if atts:
+        out["attachments"] = atts
     return out
+
+
+def _is_file_appmsg(m: dict) -> bool:
+    if m.get("type_id") != "appmsg":
+        return False
+    at = m.get("appmsg_type")  # wx prints a number; accept "6" too
+    if isinstance(at, bool):
+        return False
+    if isinstance(at, int):
+        return at == FILE_APPMSG_TYPE
+    return isinstance(at, str) and at.strip() == str(FILE_APPMSG_TYPE)
+
+
+def attachments_of(m: dict) -> List[dict]:
+    """The attachments of one `wx history` row: an image message carries its picture,
+    a file message its file. File rows are described only from wx's structured
+    `file_*` fields, never from `content`; a row from an older wx without
+    `file_name` carries nothing."""
+    ts = _i(m.get("timestamp"))
+    local_id = m.get("local_id")
+    if ts <= 0 or isinstance(local_id, bool) or not isinstance(local_id, int) or local_id < 0:
+        return []
+    if m.get("type_id") == "image":
+        return [{"id": "image:%d:%d" % (ts, local_id), "kind": "image"}]
+    if _is_file_appmsg(m):
+        name = _s(m.get("file_name")).strip()
+        if not name:
+            return []
+        att = {"id": "file:%d:%d" % (ts, local_id), "kind": "file", "name": cut(name, MAX_ATTACHMENT_NAME)}
+        size = m.get("file_size")
+        if isinstance(size, int) and not isinstance(size, bool) and size >= 0:
+            att["size"] = size
+        return [att]
+    return []
 
 
 def map_search_row(r: dict) -> Optional[dict]:
     """One `wx search` row: it has neither `sender_username` nor `local_id`, so the
-    id carries a hash of the row and the direction is unknown (`in`)."""
+    id carries a hash of the row and the direction is unknown (`in`). Without a
+    `local_id` no attachment can be addressed, so search messages carry none."""
     ts = _i(r.get("timestamp"))
     username = _s(r.get("username"))
     if ts <= 0 or not username:
@@ -432,6 +493,101 @@ def op_search(cfg: Config, params: dict) -> dict:
 
 
 OPS = {"conversations": op_conversations, "read": op_read, "search": op_search}
+ATTACHMENT_OP = "attachment"  # answered by upload, not by a JSON answer (see Bridge.serve_attachment)
+
+
+# -- attachments ---------------------------------------------------------------------
+
+def parse_attachment_id(value) -> Tuple[str, int, int]:
+    """Wire id "<kind>:<timestamp>:<local_id>" -> (kind, timestamp, local_id).
+    Anything else is OpError("unknown attachment")."""
+    m = ATTACHMENT_RE.fullmatch(value) if isinstance(value, str) else None  # `$` alone lets "\n" through
+    if not m:
+        raise OpError("unknown attachment")
+    ts, local_id = int(m.group(2)), int(m.group(3))
+    if ts <= 0 or ts > INT64_MAX or local_id > INT64_MAX:
+        raise OpError("unknown attachment")
+    return m.group(1), ts, local_id
+
+
+def wx_attachment_id(conversation: str, kind: str, ts: int, local_id: int) -> str:
+    """The id `wx extract` takes: base64url without padding of its JSON payload
+    (see src/attachment/attachment_id.rs)."""
+    payload = {"v": 1, "chat": conversation, "local_id": local_id, "create_time": ts, "kind": kind}
+    raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def wx_error_to_reader(text: str) -> str:
+    """A `wx extract` failure -> the short error the reader sees."""
+    low = text.lower()
+    if any(k in low for k in NOT_DOWNLOADED_MARKERS):
+        return "not downloaded on the source machine"
+    if any(k in low for k in UNKNOWN_ATTACHMENT_MARKERS):
+        return "unknown attachment"
+    return one_line(text)
+
+
+@dataclass
+class Upload:
+    """One extracted attachment, ready to stream to the server."""
+    path: str
+    size: int
+    content_type: str
+    name: str
+    variant: str  # "full" | "preview"
+
+
+def prepare_attachment(cfg: Config, params: dict, workdir: str) -> Upload:
+    """Run `wx extract` for one attachment into `workdir` (a private temp directory
+    the caller removes). Raises OpError with the reader's error."""
+    conv = _s(params.get("conversation")).strip()
+    if not conv:
+        raise OpError("conversation is required")
+    kind, ts, local_id = parse_attachment_id(params.get("attachment"))
+    max_bytes = params.get("max_bytes")
+    if max_bytes is None:
+        max_bytes = DEFAULT_MAX_ATTACHMENT
+    if isinstance(max_bytes, bool) or not isinstance(max_bytes, (int, float)) or max_bytes <= 0:
+        raise OpError("max_bytes must be a positive number")
+    # The chat inside the wx id is always the conversation the frame asked for,
+    # never anything carried by the attachment id itself. So an id can only reach
+    # messages of that conversation: the server's grants rule (a key may read only
+    # the conversations granted to it) checks the conversation and relies on this.
+    wx_id = wx_attachment_id(conv, kind, ts, local_id)
+    out = os.path.join(workdir, "body")
+    try:
+        result = run_wx(cfg, ["extract", wx_id, "-o", out, "--overwrite", "--json"], timeout=EXTRACT_TIMEOUT)
+    except OpError as e:
+        raise OpError(wx_error_to_reader(str(e)))
+    if not isinstance(result, dict):
+        raise OpError("wx answered in an unexpected shape")
+    try:
+        size = os.path.getsize(out)
+    except OSError:
+        raise OpError("wx extract wrote no file")
+    if size > max_bytes:
+        raise OpError("attachment too large")
+    if kind == "image":
+        fmt = _s(result.get("format")).strip().lower()
+        ext = fmt if re.match(r"^[a-z0-9]{1,8}$", fmt) else "bin"
+        return Upload(path=out, size=size, content_type=IMAGE_MIME.get(ext, "application/octet-stream"),
+                      name="image-%d.%s" % (ts, ext),
+                      variant="preview" if _s(result.get("dat_path")).endswith("_t.dat") else "full")
+    name = cut(_s(result.get("name")).strip() or "file-%d" % ts, MAX_ATTACHMENT_NAME)
+    return Upload(path=out, size=size, content_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
+                  name=name, variant="full")
+
+
+def parse_params(info: dict) -> dict:
+    raw = info.get("params")
+    try:
+        params = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw if isinstance(raw, dict) else {})
+    except ValueError:
+        raise OpError("params is not JSON")
+    if not isinstance(params, dict):
+        raise OpError("params is not an object")
+    return params
 
 
 def result_count(result: dict) -> int:
@@ -469,14 +625,7 @@ def run_op(cfg: Config, info: dict) -> Tuple[dict, int]:
         handler = OPS.get(op)
         if handler is None:
             raise OpError("unknown op")
-        raw = info.get("params")
-        try:
-            params = json.loads(raw) if isinstance(raw, str) and raw.strip() else (raw if isinstance(raw, dict) else {})
-        except ValueError:
-            raise OpError("params is not JSON")
-        if not isinstance(params, dict):
-            raise OpError("params is not an object")
-        result = handler(cfg, params)
+        result = handler(cfg, parse_params(info))
         return {"request": request, "ok": True, "result": result}, result_count(result)
     except OpError as e:
         return {"request": request, "ok": False, "error": one_line(str(e))}, 0
@@ -559,10 +708,71 @@ class Bridge:
             except Exception as e:
                 raise PushError("answer failed: %s" % e)
 
+    def post_file(self, request: str, up: Upload) -> None:
+        """Stream the attachment's bytes to the server (never read whole into memory)."""
+        headers = {"Content-Type": up.content_type, "Content-Length": str(up.size),
+                   "X-Messages-Name": urllib.parse.quote(up.name, safe=""),
+                   "X-Messages-Variant": up.variant}
+        for attempt in (1, 2):
+            with open(up.path, "rb") as f:
+                req = urllib.request.Request(self.cfg.file_url(request), data=f, method="POST",
+                                             headers=self._headers(headers))
+                try:
+                    with urllib.request.urlopen(req, timeout=UPLOAD_TIMEOUT) as resp:
+                        resp.read()
+                    return
+                except urllib.error.HTTPError as e:
+                    text = e.read(300).decode("utf-8", errors="replace")
+                    if e.code == 401 and attempt == 1:
+                        log.warning("upload got 401, refreshing token and retrying once")
+                        self.tokens.invalidate()
+                        continue
+                    raise PushError("upload failed: HTTP %s %s" % (e.code, text), e.code)
+                except PushError:
+                    raise
+                except Exception as e:
+                    raise PushError("upload failed: %s" % e)
+
+    def serve_attachment(self, info: dict) -> bool:
+        """The `attachment` op: extract into a private temp directory, upload the
+        bytes, remove the directory whatever happens. Errors are answered on the
+        answer endpoint. Returns True when the bytes were uploaded."""
+        request = _s(info.get("request"))
+        # mkdtemp creates the directory with mode 0700 (owner only)
+        workdir = tempfile.mkdtemp(prefix="wx-messages-")
+        try:
+            try:
+                up = prepare_attachment(self.cfg, parse_params(info), workdir)
+            except OpError as e:
+                error = one_line(str(e))
+            except Exception as e:  # a bad request must never kill the daemon
+                log.exception("attachment op crashed")
+                error = one_line("bridge error: %s" % e.__class__.__name__)
+            else:
+                try:
+                    self.post_file(request, up)
+                    return True
+                except PushError as e:
+                    if e.status == 404:
+                        raise  # the reader is gone; nobody to tell
+                    log.warning("%s", e)
+                    error = "attachment too large" if e.status == 413 else \
+                        ("upload failed: HTTP %s" % e.status if e.status else "upload failed")
+            body = {"request": request, "ok": False, "error": error}
+            self.post_answer(json.dumps(body, ensure_ascii=False).encode("utf-8"))
+            log.debug("attachment error: %s", error)
+            return False
+        finally:
+            shutil.rmtree(workdir, ignore_errors=True)
+
     def handle_frame(self, info: dict) -> None:
         """Runs in a worker thread."""
         started = time.monotonic()
         try:
+            if _s(info.get("op")) == ATTACHMENT_OP:
+                ok = self.serve_attachment(info)
+                log.info("op=%s %s %.2fs", ATTACHMENT_OP, "ok" if ok else "error", time.monotonic() - started)
+                return
             body, count = run_op(self.cfg, info)
             data = fit_answer(_s(info.get("op")), body)
             ok = body.get("ok")
