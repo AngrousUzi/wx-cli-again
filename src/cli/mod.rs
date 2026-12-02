@@ -305,13 +305,13 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 列出某会话的图片附件，返回不透明 attachment_id
+    /// 列出某会话的图片 / 文件附件，返回不透明 attachment_id
     Attachments {
         /// 会话名称（联系人显示名 / wxid / @chatroom username 都可以）
         chat: String,
-        /// 类型（当前仅支持 image）
+        /// 类型：image（默认）或 file（可重复传）
         #[arg(long = "kind", value_name = "KIND",
-              value_parser = ["image", "img"])]
+              value_parser = ["image", "img", "file"])]
         kinds: Vec<String>,
         /// 显示数量
         #[arg(short = 'n', long, default_value = "50")]
@@ -329,7 +329,7 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
-    /// 把单个 attachment_id 对应的资源解密写到指定文件路径
+    /// 把单个 attachment_id 对应的资源写到指定文件路径（图片解密，文件按 md5 / 大小确认后复制）
     Extract {
         /// 由 `wx attachments` 输出的不透明 ID（base64url 字符串）
         attachment_id: String,

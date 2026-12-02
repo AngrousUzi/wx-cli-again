@@ -284,24 +284,31 @@ wx biz-articles --json | jq '.[].url'             # 下游消费 URL
 
 每条返回：`account` / `account_username` / `title` / `url` / `digest` / `cover_url` / `time` / `timestamp` / `recv_time_str`。多图文推送会展开成多行。
 
-### 附件提取（图片）
+### 附件提取（图片 / 文件）
 
-聊天里的附件本体存在 `xwechat_files/<wxid>/msg/attach/...` 下的 `.dat` 文件，需要按消息所在 `message_resource.db` 的 md5 + 平台相关 image key 解码才能拿到原图。
+聊天里的图片本体存在 `xwechat_files/<wxid>/msg/attach/...` 下的 `.dat` 文件，需要按消息所在 `message_resource.db` 的 md5 + 平台相关 image key 解码才能拿到原图。
 
 ```bash
 # 1) 列出会话里的图片附件，先拿到不透明的 attachment_id
 wx attachments "张三"
 wx attachments "AI群" --kind image -n 100
 wx attachments "AI群" --since 2026-04-01 --until 2026-04-15
+wx attachments "AI群" --kind file              # 文件消息（appmsg 子类型 6）
 
 # 2) 把单个 attachment_id 解密写出去（扩展名建议保留 .jpg / .mp4 等）
 wx extract <attachment_id> -o ~/Desktop/photo.jpg
 wx extract <attachment_id> -o /tmp/x.jpg --overwrite
+wx extract <file_attachment_id> -o ~/Desktop/report.pdf
 ```
 
-`attachments` 输出每条带：`attachment_id` / `kind` / `type` / `local_id` / `timestamp` / `time`，群聊里还有 `sender` 以及稳定身份三件套 `sender_username` / `sender_contact_display` / `sender_group_nickname`（语义同 `history` / `search` / `new-messages`：`sender_username` 是 wxid，用于两个同名成员之间的稳定区分；解析不到 wxid 时这三字段不输出）。当前 `kind` 固定为 `image`；命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
+收到的文件是明文，存在 `xwechat_files/<wxid>/msg/file/<YYYY-MM>/<文件名>`，重名时 WeChat 存成 `name(1).ext`、`name(2).ext`……所以只凭文件名挑不准。`extract` 对文件消息在消息所在月及前后各一个月的目录里找同名和 `(N)` 变体，用消息 XML 里的 md5 确认内容；XML 没有 md5 时只接受唯一一个大小等于 `totallen` 的候选（几个候选大小相同且内容一致也可以），否则报 `ambiguous`。一个都对不上时报 `file not downloaded on this machine`：本机 WeChat 没下载过这个文件。
 
-`extract` 输出报告里带：`md5` / `dat_path` / `dat_size` / `output` / `output_size` / `format`（实际识别出的图片格式：jpg / png / gif / webp / hevc 等）/ `decoder`（实际选用的解码器：`legacy_xor` / `v1_aes` / `v2`）。
+`attachments` 输出每条带：`attachment_id` / `kind` / `type` / `local_id` / `timestamp` / `time`，群聊里还有 `sender` 以及稳定身份三件套 `sender_username` / `sender_contact_display` / `sender_group_nickname`（语义同 `history` / `search` / `new-messages`：`sender_username` 是 wxid，用于两个同名成员之间的稳定区分；解析不到 wxid 时这三字段不输出）。`kind` 是 `image` 或 `file`（`--kind` 可重复传，默认只列 image）；文件行另带 `file_name` / `file_size`（字节）/ `file_ext` / `file_md5`（消息 XML 里有 md5 时）。`history` / `search` / `new-messages` / `watch` 的文件消息行（`appmsg_type` 6）也带这四个字段，`content` 不变。
+
+图片的 `extract` 输出报告里带：`md5` / `dat_path` / `dat_size` / `output` / `output_size` / `format`（实际识别出的图片格式：jpg / png / gif / webp / hevc 等）/ `decoder`（实际选用的解码器：`legacy_xor` / `v1_aes` / `v2`）。
+`dat_path` 以 `_t.dat` 结尾是缩略图，`_h.dat` 是高清版，`.dat` 是原图；WeChat 只在有人点开图片时才下载原图，所以很多图片本机只有缩略图。
+
+文件的 `extract` 报告里带：`kind`（`file`）/ `name` / `source_path`（WeChat 存的那份）/ `output` / `output_size` / `matched_by`（`md5` 或 `size`）/ `md5`（按 md5 确认时）。
 
 支持的解码档位：
 - **legacy XOR**：早期单字节 XOR，无 magic（按文件首字节探测格式自动反推）

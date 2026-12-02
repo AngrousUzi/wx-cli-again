@@ -216,18 +216,208 @@ fn pick_best_in_img_dir(img_dir: &Path, file_md5: &str) -> Option<PathBuf> {
     None
 }
 
+/// 消息所在月 + 前后各一个月的 `YYYY-MM`（顺序：上月、当月、下月）。
+/// 按日历月加减，不按 31 天：3 月 1 日减 31 天会跳过 2 月。
 fn three_month_candidates(unix_ts: i64) -> Vec<String> {
-    use chrono::{Datelike, Duration};
+    use chrono::Datelike;
     let dt = match chrono::Local.timestamp_opt(unix_ts, 0).single() {
         Some(d) => d,
         None => return Vec::new(),
     };
-    let prev = dt - Duration::days(31);
-    let next = dt + Duration::days(31);
-    [prev, dt, next]
+    let index = dt.year() as i64 * 12 + dt.month0() as i64;
+    [index - 1, index, index + 1]
         .iter()
-        .map(|d| format!("{:04}-{:02}", d.year(), d.month()))
+        .map(|i| format!("{:04}-{:02}", i.div_euclid(12), i.rem_euclid(12) + 1))
         .collect()
+}
+
+// ─── 文件消息本体（明文存放在 msg/file/<YYYY-MM>/ 下）─────────────────────
+
+/// `<wxchat_base>/msg/file`：WeChat 收到的文件按月明文存放在这里。
+pub fn file_root_for(wxchat_base: &Path) -> PathBuf {
+    wxchat_base.join("msg").join("file")
+}
+
+/// `candidate` 是否是 `name` 本身或 WeChat 重名时存的 `stem(N).ext` 变体。
+///
+/// 扩展名按最后一个 `.` 切（`a.tar.gz` → `a.tar(1).gz`）；没有扩展名时是 `name(N)`；
+/// 文件名开头的 `.` 不算扩展名分隔符。名字本身带括号（`report (final).pdf`）
+/// 时只认末尾紧贴扩展名的 `(数字)`。
+pub fn is_file_name_variant(candidate: &str, name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    if candidate == name {
+        return true;
+    }
+    let (stem, dot_ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    let Some(rest) = candidate
+        .strip_prefix(stem)
+        .and_then(|r| r.strip_suffix(dot_ext))
+    else {
+        return false;
+    };
+    match rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+        Some(n) => !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// 在 `file_root/<月>/` 下（消息所在月及前后各一个月）列出名字是 `name` 或其 `(N)` 变体的文件。
+/// 结果按（月份顺序：当月优先，然后上月、下月；同月内按文件名）排好。
+pub fn list_file_candidates(file_root: &Path, name: &str, create_time: i64) -> Vec<PathBuf> {
+    let months = three_month_candidates(create_time);
+    // 当月优先，再上月、下月
+    let ordered: Vec<&String> = match months.as_slice() {
+        [prev, cur, next] => vec![cur, prev, next],
+        other => other.iter().collect(),
+    };
+    let mut out = Vec::new();
+    for ym in ordered {
+        let Ok(entries) = std::fs::read_dir(file_root.join(ym)) else {
+            continue;
+        };
+        let mut hits: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map(|t| t.is_file()).unwrap_or(false))
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .map(|n| is_file_name_variant(n, name))
+                    .unwrap_or(false)
+            })
+            .map(|e| e.path())
+            .collect();
+        hits.sort();
+        out.extend(hits);
+    }
+    out
+}
+
+/// 选中的文件本体靠什么确认。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileMatchedBy {
+    /// 内容 md5 等于消息 XML 里的 md5
+    Md5,
+    /// 消息没有 md5：唯一一个大小等于 totallen 的候选（或几个候选内容完全相同）
+    Size,
+}
+
+impl FileMatchedBy {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            FileMatchedBy::Md5 => "md5",
+            FileMatchedBy::Size => "size",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FileBody {
+    pub path: PathBuf,
+    pub size: u64,
+    /// 计算过的内容 md5（小写 hex）；按 md5 确认时必有
+    pub md5: Option<String>,
+    pub matched_by: FileMatchedBy,
+}
+
+/// 流式计算文件内容 md5（小写 hex），不把整个文件读进内存。
+pub fn file_md5_hex(path: &Path) -> Result<String> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).with_context(|| format!("打开 {:?}", path))?;
+    let mut ctx = md5::Context::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut buf).with_context(|| format!("读取 {:?}", path))?;
+        if n == 0 {
+            break;
+        }
+        ctx.consume(&buf[..n]);
+    }
+    Ok(format!("{:x}", ctx.compute()))
+}
+
+/// 从候选里挑出这条文件消息的本体。
+///
+/// - 有 `md5`：先算大小等于 `total_len` 的候选，再算其余的，取内容 md5 相等的第一个；
+/// - 没有 `md5`：大小等于 `total_len` 的候选恰好一个就取它；多个时内容必须完全相同
+///   （md5 相等），否则报 ambiguous；
+/// - 都对不上：报 "not downloaded"（本机 WeChat 没存这个文件）。
+pub fn select_file_body(
+    candidates: &[PathBuf],
+    total_len: Option<u64>,
+    md5: Option<&str>,
+    name: &str,
+) -> Result<FileBody> {
+    let sized: Vec<(PathBuf, u64)> = candidates
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok().map(|m| (p.clone(), m.len())))
+        .collect();
+    let not_found = || {
+        anyhow!(
+            "file not downloaded on this machine: 找不到 {:?} 的本地文件（{} 个同名候选都对不上；WeChat 只保存打开过或自动下载的文件）",
+            name,
+            sized.len()
+        )
+    };
+
+    if let Some(want) = md5 {
+        let want = want.to_ascii_lowercase();
+        let (same_size, other): (Vec<_>, Vec<_>) = sized
+            .iter()
+            .partition(|(_, len)| total_len.map(|t| t == *len).unwrap_or(false));
+        for (path, len) in same_size.into_iter().chain(other) {
+            let got = file_md5_hex(path)?;
+            if got == want {
+                return Ok(FileBody {
+                    path: path.clone(),
+                    size: *len,
+                    md5: Some(got),
+                    matched_by: FileMatchedBy::Md5,
+                });
+            }
+        }
+        return Err(not_found());
+    }
+
+    let Some(total) = total_len else {
+        return Err(anyhow!(
+            "ambiguous: 消息里既没有 md5 也没有 totallen，无法确认 {:?} 的本地文件",
+            name
+        ));
+    };
+    let same: Vec<&(PathBuf, u64)> = sized.iter().filter(|(_, len)| *len == total).collect();
+    match same.as_slice() {
+        [] => Err(not_found()),
+        [(path, len)] => Ok(FileBody {
+            path: path.clone(),
+            size: *len,
+            md5: None,
+            matched_by: FileMatchedBy::Size,
+        }),
+        [(first, len), rest @ ..] => {
+            let h0 = file_md5_hex(first)?;
+            for (p, _) in rest {
+                if file_md5_hex(p)? != h0 {
+                    return Err(anyhow!(
+                        "ambiguous: {} 个本地文件都叫 {:?} 且大小都是 {} 字节，但内容不同，消息里没有 md5 可以区分",
+                        same.len(),
+                        name,
+                        total
+                    ));
+                }
+            }
+            Ok(FileBody {
+                path: first.clone(),
+                size: *len,
+                md5: Some(h0),
+                matched_by: FileMatchedBy::Size,
+            })
+        }
+    }
 }
 
 /// 把 `<wxchat_base>` （即 `db_storage` 父目录）拼成 `<base>/msg/attach`。
@@ -424,6 +614,156 @@ mod tests {
             pick_best_in_img_dir(&img, md5).unwrap().file_name().unwrap(),
             format!("{}.dat", md5).as_str()
         );
+    }
+
+    #[test]
+    fn three_month_candidates_uses_calendar_months() {
+        // 3 月 1 日减 31 天会落到 1 月；必须是 2 月
+        let ts = chrono::Local
+            .with_ymd_and_hms(2025, 3, 1, 12, 0, 0)
+            .unwrap()
+            .timestamp();
+        assert_eq!(three_month_candidates(ts), vec!["2025-02", "2025-03", "2025-04"]);
+        // 1 月 31 日 + 31 天会跳过 2 月；跨年也要对
+        let ts = chrono::Local
+            .with_ymd_and_hms(2025, 1, 31, 12, 0, 0)
+            .unwrap()
+            .timestamp();
+        assert_eq!(three_month_candidates(ts), vec!["2024-12", "2025-01", "2025-02"]);
+        let ts = chrono::Local
+            .with_ymd_and_hms(2024, 12, 15, 12, 0, 0)
+            .unwrap()
+            .timestamp();
+        assert_eq!(three_month_candidates(ts), vec!["2024-11", "2024-12", "2025-01"]);
+    }
+
+    #[test]
+    fn file_name_variants() {
+        assert!(is_file_name_variant("a.pdf", "a.pdf"));
+        assert!(is_file_name_variant("a(1).pdf", "a.pdf"));
+        assert!(is_file_name_variant("a(12).pdf", "a.pdf"));
+        assert!(!is_file_name_variant("a().pdf", "a.pdf"));
+        assert!(!is_file_name_variant("a(x).pdf", "a.pdf"));
+        assert!(!is_file_name_variant("a (1).pdf", "a.pdf"));
+        assert!(!is_file_name_variant("a(1).pdf.pdf", "a.pdf"));
+        assert!(!is_file_name_variant("ab.pdf", "a.pdf"));
+        assert!(!is_file_name_variant("a.pdf(1)", "a.pdf"));
+        // 名字本身带括号
+        assert!(is_file_name_variant("report (final).pdf", "report (final).pdf"));
+        assert!(is_file_name_variant("report (final)(2).pdf", "report (final).pdf"));
+        assert!(!is_file_name_variant("report (2).pdf", "report (final).pdf"));
+        assert!(is_file_name_variant("v(3)(1).txt", "v(3).txt"));
+        assert!(!is_file_name_variant("v(1).txt", "v(3).txt"));
+        // 没有扩展名 / 点开头 / 多段扩展名
+        assert!(is_file_name_variant("README(1)", "README"));
+        assert!(!is_file_name_variant("README(1).md", "README"));
+        assert!(is_file_name_variant(".env(1)", ".env"));
+        assert!(is_file_name_variant("a.tar(1).gz", "a.tar.gz"));
+        assert!(!is_file_name_variant("a(1).tar.gz", "a.tar.gz"));
+        // 中文名
+        assert!(is_file_name_variant("报告(1).docx", "报告.docx"));
+        assert!(!is_file_name_variant("x", ""));
+    }
+
+    fn md5_of(bytes: &[u8]) -> String {
+        format!("{:x}", md5::compute(bytes))
+    }
+
+    /// 2025-08 当月 + 07 / 09 两个邻月目录
+    fn file_tree() -> (PathBuf, i64) {
+        let root = tempdir_for_test().join("msg").join("file");
+        for ym in ["2025-07", "2025-08", "2025-09", "2025-11"] {
+            std::fs::create_dir_all(root.join(ym)).unwrap();
+        }
+        let ts = chrono::Local
+            .with_ymd_and_hms(2025, 8, 15, 12, 0, 0)
+            .unwrap()
+            .timestamp();
+        (root, ts)
+    }
+
+    #[test]
+    fn list_candidates_own_month_first_and_skips_far_months() {
+        let (root, ts) = file_tree();
+        std::fs::write(root.join("2025-07").join("a.pdf"), b"old").unwrap();
+        std::fs::write(root.join("2025-08").join("a(1).pdf"), b"one").unwrap();
+        std::fs::write(root.join("2025-08").join("a.pdf"), b"zero").unwrap();
+        std::fs::write(root.join("2025-08").join("b.pdf"), b"other").unwrap();
+        std::fs::write(root.join("2025-11").join("a.pdf"), b"far").unwrap();
+        let names: Vec<String> = list_file_candidates(&root, "a.pdf", ts)
+            .iter()
+            .map(|p| {
+                let month = p.parent().unwrap().file_name().unwrap().to_str().unwrap();
+                format!("{}/{}", month, p.file_name().unwrap().to_str().unwrap())
+            })
+            .collect();
+        assert_eq!(names, vec!["2025-08/a(1).pdf", "2025-08/a.pdf", "2025-07/a.pdf"]);
+    }
+
+    #[test]
+    fn select_by_md5_picks_the_variant_with_matching_content() {
+        let (root, ts) = file_tree();
+        // 同名同大小、内容不同：只有 md5 能分清
+        std::fs::write(root.join("2025-08").join("a.pdf"), b"AAAA").unwrap();
+        std::fs::write(root.join("2025-08").join("a(1).pdf"), b"BBBB").unwrap();
+        std::fs::write(root.join("2025-09").join("a(2).pdf"), b"CCCCCC").unwrap();
+        let c = list_file_candidates(&root, "a.pdf", ts);
+        let got = select_file_body(&c, Some(4), Some(&md5_of(b"BBBB")), "a.pdf").unwrap();
+        assert_eq!(got.path.file_name().unwrap(), "a(1).pdf");
+        assert_eq!(got.matched_by, FileMatchedBy::Md5);
+        assert_eq!(got.md5.as_deref(), Some(md5_of(b"BBBB").as_str()));
+        // md5 大写也认；大小与 totallen 不符的候选在最后也会被算
+        let upper = md5_of(b"CCCCCC").to_ascii_uppercase();
+        let got = select_file_body(&c, Some(4), Some(&upper), "a.pdf").unwrap();
+        assert_eq!(got.path.file_name().unwrap(), "a(2).pdf");
+        // md5 谁都对不上
+        let err = select_file_body(&c, Some(4), Some(&md5_of(b"zzz")), "a.pdf").unwrap_err();
+        assert!(err.to_string().contains("not downloaded"), "{}", err);
+    }
+
+    #[test]
+    fn select_by_size_without_md5() {
+        let (root, ts) = file_tree();
+        std::fs::write(root.join("2025-08").join("a.pdf"), b"AAAA").unwrap();
+        std::fs::write(root.join("2025-08").join("a(1).pdf"), b"BBBBBB").unwrap();
+        let c = list_file_candidates(&root, "a.pdf", ts);
+        let got = select_file_body(&c, Some(6), None, "a.pdf").unwrap();
+        assert_eq!(got.path.file_name().unwrap(), "a(1).pdf");
+        assert_eq!(got.matched_by, FileMatchedBy::Size);
+        // 没有大小相同的
+        let err = select_file_body(&c, Some(5), None, "a.pdf").unwrap_err();
+        assert!(err.to_string().contains("not downloaded"), "{}", err);
+        // 既没有 md5 也没有 totallen
+        let err = select_file_body(&c, None, None, "a.pdf").unwrap_err();
+        assert!(err.to_string().contains("ambiguous"), "{}", err);
+    }
+
+    #[test]
+    fn select_by_size_several_candidates_must_be_identical() {
+        let (root, ts) = file_tree();
+        std::fs::write(root.join("2025-08").join("a.pdf"), b"SAME").unwrap();
+        std::fs::write(root.join("2025-07").join("a.pdf"), b"SAME").unwrap();
+        let c = list_file_candidates(&root, "a.pdf", ts);
+        let got = select_file_body(&c, Some(4), None, "a.pdf").unwrap();
+        assert_eq!(got.matched_by, FileMatchedBy::Size);
+        assert_eq!(got.path.parent().unwrap().file_name().unwrap(), "2025-08");
+        // 同大小、内容不同 → ambiguous
+        std::fs::write(root.join("2025-09").join("a(1).pdf"), b"DIFF").unwrap();
+        let c = list_file_candidates(&root, "a.pdf", ts);
+        let err = select_file_body(&c, Some(4), None, "a.pdf").unwrap_err();
+        assert!(err.to_string().contains("ambiguous"), "{}", err);
+    }
+
+    #[test]
+    fn select_with_no_candidates_is_not_downloaded() {
+        let (root, ts) = file_tree();
+        let c = list_file_candidates(&root, "missing.zip", ts);
+        assert!(c.is_empty());
+        let err = select_file_body(&c, Some(1), Some(&md5_of(b"x")), "missing.zip").unwrap_err();
+        assert!(err.to_string().contains("not downloaded"), "{}", err);
+        // 根目录都不存在
+        let c = list_file_candidates(&root.join("nope"), "missing.zip", ts);
+        assert!(c.is_empty());
     }
 
     fn tempdir_for_test() -> PathBuf {

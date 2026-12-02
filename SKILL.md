@@ -261,7 +261,7 @@ wx biz-articles --since 2026-05-10 --json | jq '.[].url'
 
 每条返回的字段：`account` / `account_username`（`gh_*`）/ `title` / `url`（`mp.weixin.qq.com` 链接）/ `digest` / `cover_url` / `time` + `timestamp`（文章发布时间）/ `recv_time_str` + `recv_time`（微信接收推送的时间）。多图文推送会展开为多行。
 
-### 附件提取（图片）
+### 附件提取（图片 / 文件）
 
 聊天里的图片本体在 `xwechat_files/<wxid>/msg/attach/...` 下加密存储（`.dat`），需要按消息所在 `message_resource.db` 的 md5 + 平台相关 image key 才能解码。两步走：
 
@@ -270,15 +270,20 @@ wx biz-articles --since 2026-05-10 --json | jq '.[].url'
 wx attachments "张三"
 wx attachments "AI群" --kind image -n 100
 wx attachments "AI群" --since 2026-04-01 --until 2026-04-15
+wx attachments "AI群" --kind file              # 文件消息
 
 # 2) 用 attachment_id 把单个资源解密写到指定路径
 wx extract <attachment_id> -o ~/Desktop/photo.jpg
 wx extract <attachment_id> -o /tmp/x.jpg --overwrite
+wx extract <file_attachment_id> -o ~/Desktop/report.pdf
 ```
 
-`attachments` 输出每条带：`attachment_id` / `kind`（当前固定 `image`）/ `type` / `local_id` / `timestamp` / `time`，群聊里另带 `sender` 和稳定身份三件套（同上文）。命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
+文件是明文，存在 `msg/file/<YYYY-MM>/`，重名时是 `name(N).ext`。`extract` 在消息所在月及前后各一个月里找，用消息 XML 的 md5 确认（没有 md5 时用 `totallen` 大小，几个候选大小相同又内容不同则报 `ambiguous`）；找不到报 `file not downloaded on this machine`。
 
-`extract` 报告里带：`md5` / `dat_path` / `dat_size` / `output` / `output_size` / `format`（实际识别出的图片格式：jpg / png / gif / webp / hevc 等）/ `decoder`（实际选用的解码器：`legacy_xor` / `v1_aes` / `v2`）。
+`attachments` 输出每条带：`attachment_id` / `kind`（`image` 或 `file`，默认只列 image）/ `type` / `local_id` / `timestamp` / `time`，群聊里另带 `sender` 和稳定身份三件套（同上文）。文件行另带 `file_name` / `file_size` / `file_ext` / `file_md5`；`history` 等的文件消息行（`appmsg_type` 6）也带这四个字段。
+
+图片的 `extract` 报告里带：`md5` / `dat_path` / `dat_size` / `output` / `output_size` / `format`（实际识别出的图片格式：jpg / png / gif / webp / hevc 等）/ `decoder`（实际选用的解码器：`legacy_xor` / `v1_aes` / `v2`）。
+`dat_path` 以 `_t.dat` 结尾是缩略图（WeChat 没下载原图时只有它），`_h.dat` 高清，`.dat` 原图。文件的 `extract` 报告：`kind` / `name` / `source_path` / `output` / `output_size` / `matched_by`（`md5` | `size`）/ `md5`（按 md5 确认时）。
 
 支持的解码档位：
 - **legacy XOR**：早期单字节 XOR，无 magic（按文件首字节探测格式自动反推）

@@ -2477,6 +2477,11 @@ pub fn attach_type_fields(msg: &mut Value, local_type: i64, content: &str) {
         if code == 49 {
             if let Some(at) = appmsg_type_code(content) {
                 obj.insert("appmsg_type".into(), json!(at));
+                if at == 6 {
+                    if let Some(f) = file_appmsg_fields(content) {
+                        insert_file_fields(obj, &f);
+                    }
+                }
             }
         }
     }
@@ -2626,6 +2631,87 @@ fn format_file_appmsg<'a, 'input>(appmsg: Node<'a, 'input>, title: &str) -> Stri
         base
     } else {
         format!("{} ({})", base, meta.join(", "))
+    }
+}
+
+/// 文件消息（appmsg `<type>6</type>`）的结构化字段。
+///
+/// `name` 是 `<title>`（文件名），`size` 是 `<appattach><totallen>`（字节），
+/// `ext` 是 `<appattach><fileext>`，`md5` 是文件本体的 md5（小写 hex），
+/// 消息 XML 没带或不是 32 位 hex 时为 None。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileAppmsg {
+    pub name: String,
+    pub size: Option<u64>,
+    pub ext: Option<String>,
+    pub md5: Option<String>,
+}
+
+fn normalize_md5(value: &str) -> Option<String> {
+    let v = value.trim();
+    (v.len() == 32 && v.chars().all(|c| c.is_ascii_hexdigit())).then(|| v.to_ascii_lowercase())
+}
+
+/// 从消息原文（可能带群聊的 `wxid:\n` 前缀）提取文件消息的字段。
+/// 不是 appmsg 或 appmsg 子类型不是 6 时返回 None。
+pub fn file_appmsg_fields(content: &str) -> Option<FileAppmsg> {
+    // 群聊前缀 `wxid_x:\n` 里没有 `<`，从第一个 `<` 起就是 XML
+    let xml = &content[content.find('<')?..];
+    if !xml.contains("<appmsg") {
+        return None;
+    }
+    if let Ok(doc) = Document::parse(xml) {
+        let appmsg = doc.descendants().find(|n| n.has_tag_name("appmsg"))?;
+        if xml_text(xml_child(appmsg, "type")).as_deref() != Some("6") {
+            return None;
+        }
+        let attach = xml_child(appmsg, "appattach");
+        let md5 = xml_text(xml_child(appmsg, "md5"))
+            .and_then(|v| normalize_md5(&v))
+            .or_else(|| {
+                attach
+                    .and_then(|a| xml_text(xml_child(a, "md5")))
+                    .and_then(|v| normalize_md5(&v))
+            });
+        return Some(FileAppmsg {
+            name: xml_text(xml_child(appmsg, "title")).unwrap_or_default(),
+            size: attach
+                .and_then(|a| xml_text(xml_child(a, "totallen")))
+                .and_then(|v| v.parse::<u64>().ok()),
+            ext: attach.and_then(|a| xml_text(xml_child(a, "fileext"))),
+            md5,
+        });
+    }
+    // XML 不规范时退回逐标签扫描（同 parse_appmsg_legacy）
+    if appmsg_type_code(xml) != Some(6) {
+        return None;
+    }
+    let text = |tag: &str| {
+        extract_xml_text(xml, tag)
+            .map(|v| unescape_html(strip_xml_cdata(v.trim())).trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    Some(FileAppmsg {
+        name: text("title").unwrap_or_default(),
+        size: text("totallen").and_then(|v| v.parse::<u64>().ok()),
+        ext: text("fileext"),
+        md5: text("md5").and_then(|v| normalize_md5(&v)),
+    })
+}
+
+/// 把 `file_name` / `file_size` / `file_ext` / `file_md5` 写进一行 JSON（缺的字段不写）。
+pub fn insert_file_fields(obj: &mut serde_json::Map<String, Value>, f: &FileAppmsg) {
+    if !f.name.is_empty() {
+        obj.insert("file_name".into(), json!(f.name));
+    }
+    if let Some(size) = f.size {
+        obj.insert("file_size".into(), json!(size));
+    }
+    if let Some(ext) = &f.ext {
+        obj.insert("file_ext".into(), json!(ext));
+    }
+    if let Some(md5) = &f.md5 {
+        obj.insert("file_md5".into(), json!(md5));
     }
 }
 
@@ -2869,7 +2955,10 @@ fn unescape_html(s: &str) -> String {
 
 #[cfg(test)]
 mod type_fields_tests {
-    use super::{appmsg_type_code, attach_type_fields, type_code, type_id};
+    use super::{
+        appmsg_type_code, attach_type_fields, file_appmsg_fields, parse_attachment_kinds,
+        type_code, type_id,
+    };
     use serde_json::json;
 
     #[test]
@@ -2902,6 +2991,91 @@ mod type_fields_tests {
         assert_eq!(msg["type_code"], 49);
         assert_eq!(msg["type_id"], "appmsg");
         assert_eq!(msg["appmsg_type"], 6);
+    }
+
+    const FILE_XML: &str = "wxid_sender:\n<?xml version=\"1.0\"?>\n<msg><appmsg appid=\"\" sdkver=\"0\">\
+        <title><![CDATA[季度 报告 (final).pdf]]></title><des></des><type>6</type>\
+        <appattach><totallen>123456</totallen><attachid>@cdn_x</attachid>\
+        <fileext><![CDATA[pdf]]></fileext></appattach>\
+        <md5>0123456789ABCDEF0123456789abcdef</md5></appmsg>\
+        <fromusername>wxid_sender</fromusername></msg>";
+
+    #[test]
+    fn file_fields_with_md5_and_group_prefix() {
+        let f = file_appmsg_fields(FILE_XML).unwrap();
+        assert_eq!(f.name, "季度 报告 (final).pdf");
+        assert_eq!(f.size, Some(123456));
+        assert_eq!(f.ext.as_deref(), Some("pdf"));
+        assert_eq!(f.md5.as_deref(), Some("0123456789abcdef0123456789abcdef"));
+    }
+
+    #[test]
+    fn file_fields_without_md5_or_size() {
+        let xml = "<msg><appmsg><title>notes</title><type>6</type><appattach>\
+                   <totallen>abc</totallen></appattach><md5>not-a-md5</md5></appmsg></msg>";
+        let f = file_appmsg_fields(xml).unwrap();
+        assert_eq!(f.name, "notes");
+        assert_eq!((f.size, f.ext, f.md5), (None, None, None));
+    }
+
+    #[test]
+    fn file_fields_md5_inside_appattach() {
+        let xml = "<msg><appmsg><title>a.zip</title><type>6</type><appattach>\
+                   <totallen>9</totallen><md5>ffffffffffffffffffffffffffffffff</md5>\
+                   </appattach></appmsg></msg>";
+        let f = file_appmsg_fields(xml).unwrap();
+        assert_eq!(f.md5.as_deref(), Some("ffffffffffffffffffffffffffffffff"));
+    }
+
+    #[test]
+    fn file_fields_only_for_type_6() {
+        let link = "<msg><appmsg><title>a link</title><type>5</type><url>https://x</url></appmsg></msg>";
+        assert_eq!(file_appmsg_fields(link), None);
+        assert_eq!(file_appmsg_fields("plain text"), None);
+        assert_eq!(file_appmsg_fields("<msg><img/></msg>"), None);
+    }
+
+    #[test]
+    fn file_fields_fallback_on_broken_xml() {
+        // 不闭合的 XML：DOM 解析失败，走逐标签扫描
+        let xml = "<msg><appmsg><title>x &amp; y.txt</title><type>6</type><appattach>\
+                   <totallen>5</totallen><fileext>txt</fileext></appattach>\
+                   <md5>AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA</md5><broken>";
+        let f = file_appmsg_fields(xml).unwrap();
+        assert_eq!(f.name, "x & y.txt");
+        assert_eq!(f.size, Some(5));
+        assert_eq!(f.ext.as_deref(), Some("txt"));
+        assert_eq!(f.md5.as_deref(), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn attach_type_fields_adds_file_fields_for_files_only() {
+        let mut msg = json!({"content": "[文件] x"});
+        attach_type_fields(&mut msg, 49, FILE_XML);
+        assert_eq!(msg["appmsg_type"], 6);
+        assert_eq!(msg["file_name"], "季度 报告 (final).pdf");
+        assert_eq!(msg["file_size"], 123456);
+        assert_eq!(msg["file_ext"], "pdf");
+        assert_eq!(msg["file_md5"], "0123456789abcdef0123456789abcdef");
+        assert_eq!(msg["content"], "[文件] x"); // content 不动
+
+        let mut link = json!({});
+        attach_type_fields(&mut link, 49, "<msg><appmsg><title>t</title><type>5</type></appmsg></msg>");
+        assert_eq!(link["appmsg_type"], 5);
+        assert!(link.get("file_name").is_none());
+
+        let mut text = json!({});
+        attach_type_fields(&mut text, 1, FILE_XML);
+        assert!(text.get("file_name").is_none());
+    }
+
+    #[test]
+    fn attachment_kinds_accept_file() {
+        use crate::attachment::AttachmentKind;
+        let k = parse_attachment_kinds(Some(&["file".to_string(), "img".to_string()])).unwrap();
+        assert_eq!(k, vec![(AttachmentKind::File, 49), (AttachmentKind::Image, 3)]);
+        assert_eq!(parse_attachment_kinds(None).unwrap(), vec![(AttachmentKind::Image, 3)]);
+        assert!(parse_attachment_kinds(Some(&["video".to_string()])).is_err());
     }
 }
 
@@ -5485,8 +5659,9 @@ pub async fn q_biz_articles(
 // - V2 image AES key 通过 `image_key::default_provider()` 拿（codex 后续填实现）。
 //   缺 key 时 V2 解码会返回明确错误，CLI 直接抛给用户。
 
-/// 列出某会话内的附件消息（当前仅 image）。返回每条的 `attachment_id`，
-/// 后续传给 `Extract` 才真正读 message_resource.db + 解密 .dat。
+/// 列出某会话内的附件消息（image / file）。返回每条的 `attachment_id`，
+/// 后续传给 `Extract` 才真正读 message_resource.db + 解密 .dat（图片）
+/// 或在 msg/file 下找文件本体（文件）。文件行另带 `file_name` / `file_size` / `file_ext` / `file_md5`。
 pub async fn q_attachments(
     db: &DbCache,
     names: &Names,
@@ -5510,7 +5685,7 @@ pub async fn q_attachments(
     // 解析 kinds → 低 32 bit local_type 集合
     let kind_filters: Vec<(AttachmentKind, i64)> = parse_attachment_kinds(kinds.as_deref())?;
     if kind_filters.is_empty() {
-        anyhow::bail!("kinds 为空 — 当前至少传一种 image");
+        anyhow::bail!("kinds 为空 — 至少传一种 image / file");
     }
     let lo32_types: Vec<i64> = kind_filters.iter().map(|(_, t)| *t).collect();
     // local_type → AttachmentKind 反查（mask 完后定 kind）
@@ -5531,13 +5706,20 @@ pub async fn q_attachments(
         HashMap::new()
     };
 
-    let mut all_rows: Vec<(i64, i64, i64, i64, String, String, i64, i64)> = Vec::new();
-    let mut shard_hits = 0usize;
-    // 元组：(local_id, local_type_lo32, create_time, real_sender_id, sender_label,
-    //        sender_username, ts_for_sort, db_idx)
     // sender_username 是稳定 wxid，用来让 sender_contact_display / sender_group_nickname
     // 落在 attachment row 上（消除"两个同名成员的图分不清谁发的"歧义）。
-    for (db_idx, shard) in shards.iter().enumerate() {
+    struct AttachRow {
+        local_id: i64,
+        lo32: i64,
+        ts: i64,
+        sender: String,
+        sender_uname: String,
+        /// type 49 的行：文件消息的结构化字段（非文件的 appmsg 已被过滤掉）
+        file: Option<FileAppmsg>,
+    }
+    let mut all_rows: Vec<AttachRow> = Vec::new();
+    let mut shard_hits = 0usize;
+    for shard in shards.iter() {
         let rel = shard.rel_key.clone();
         let tname = shard.table.clone();
         let uname = username.clone();
@@ -5549,13 +5731,12 @@ pub async fn q_attachments(
         let until2 = until;
         // per-DB 软上限避免巨群全量加载
         let per_db_cap = (offset + limit).max(limit) * 2;
-        let db_idx2 = db_idx as i64;
 
         let Some((conn, _)) = db.open_query_conn(&rel).await? else {
             continue;
         };
 
-        let rows: Vec<(i64, i64, i64, i64, String, String, i64, i64)> =
+        let rows: Vec<AttachRow> =
             tokio::task::spawn_blocking(move || {
                 let id2u = load_id2u(&conn);
 
@@ -5581,18 +5762,19 @@ pub async fn q_attachments(
                 }
                 let where_clause = format!("WHERE {}", clauses.join(" AND "));
 
+                // 没有 SQL LIMIT：type 49 里只有 appmsg 子类型 6 是文件，子类型在压缩过的
+                // XML 里，SQL 过滤不了；改为逐行判断、凑满 per_db_cap 条就停（query_map 是惰性的）。
                 let sql = format!(
                     "SELECT local_id, local_type, create_time, real_sender_id,
                             message_content, WCDB_CT_message_content
-                     FROM [{}] {} ORDER BY create_time DESC LIMIT ?",
+                     FROM [{}] {} ORDER BY create_time DESC",
                     tname, where_clause
                 );
-                params.push(Box::new(per_db_cap as i64));
 
                 let params_ref: Vec<&dyn rusqlite::types::ToSql> =
                     params.iter().map(|p| p.as_ref()).collect();
                 let mut stmt = conn.prepare(&sql)?;
-                let rows: Vec<(i64, i64, i64, i64, String, String, i64, i64)> = stmt
+                let rows: Vec<AttachRow> = stmt
                     .query_map(params_ref.as_slice(), |row| {
                         let local_id: i64 = row.get(0)?;
                         let raw_type: i64 = row.get(1)?;
@@ -5602,6 +5784,14 @@ pub async fn q_attachments(
                         let content_bytes = get_content_bytes(row, 4);
                         let ct: i64 = row.get::<_, i64>(5).unwrap_or(0);
                         let content = decompress_message(&content_bytes, ct);
+                        let file = if lo32 == 49 {
+                            match file_appmsg_fields(&content) {
+                                Some(f) => Some(f),
+                                None => return Ok(None), // 链接 / 引用 / 小程序…不是文件
+                            }
+                        } else {
+                            None
+                        };
                         let (sender, sender_uname) = if is_group2 {
                             (
                                 sender_label(
@@ -5624,9 +5814,10 @@ pub async fn q_attachments(
                         } else {
                             (String::new(), String::new())
                         };
-                        Ok((local_id, lo32, ts, real_sender_id, sender, sender_uname, ts, db_idx2))
+                        Ok(Some(AttachRow { local_id, lo32, ts, sender, sender_uname, file }))
                     })?
-                    .filter_map(|r| r.ok())
+                    .filter_map(|r| r.ok().flatten())
+                    .take(per_db_cap)
                     .collect();
                 Ok::<_, anyhow::Error>(rows)
             })
@@ -5637,13 +5828,13 @@ pub async fn q_attachments(
         all_rows.extend(rows);
     }
 
-    // 全局按 ts DESC 排序后分页（ts_for_sort 在 tuple index 6）
-    all_rows.sort_by_key(|r| std::cmp::Reverse(r.6));
+    // 全局按 ts DESC 排序后分页
+    all_rows.sort_by_key(|r| std::cmp::Reverse(r.ts));
     let paged: Vec<_> = all_rows.into_iter().skip(offset).take(limit).collect();
 
     // 翻成 JSON
     let mut results: Vec<Value> = Vec::with_capacity(paged.len());
-    for (local_id, lo32, ts, _real_sender_id, sender, sender_uname, _ts2, _db_idx) in paged {
+    for AttachRow { local_id, lo32, ts, sender, sender_uname, file } in paged {
         let kind = type_to_kind
             .get(&lo32)
             .copied()
@@ -5666,6 +5857,9 @@ pub async fn q_attachments(
             "timestamp": ts,
             "time": fmt_time(ts, "%Y-%m-%d %H:%M"),
         });
+        if let (Some(f), Some(obj)) = (file.as_ref(), row.as_object_mut()) {
+            insert_file_fields(obj, f);
+        }
         if is_group && !sender.is_empty() {
             row["sender"] = Value::String(sender);
         }
@@ -5699,7 +5893,7 @@ pub async fn q_attachments(
 /// 解码 attachment_id → 查 message_resource.db → 找本地 .dat → 解密 → 写盘。
 pub async fn q_extract(
     db: &DbCache,
-    _names: &Names,
+    names: &Names,
     attachment_id: &str,
     output: &str,
     overwrite: bool,
@@ -5726,6 +5920,10 @@ pub async fn q_extract(
                 .await
                 .with_context(|| format!("创建输出目录失败：{}", parent.display()))?;
         }
+    }
+
+    if id.kind == crate::attachment::AttachmentKind::File {
+        return extract_file_attachment(db, names, &id, &output_path).await;
     }
 
     // 1) 拿 message_resource.db
@@ -5818,8 +6016,117 @@ pub async fn q_extract(
     Ok(report)
 }
 
+/// 文件消息的 extract：按 `(chat, local_id, create_time)` 找到消息行，读 XML 里的
+/// 文件名 / totallen / md5，在 `<wxchat_base>/msg/file/<YYYY-MM>/` 下（消息所在月及
+/// 前后各一个月）找同名或 `name(N).ext` 的文件，按 md5（没有 md5 时按大小）确认后复制到 `output_path`。
+async fn extract_file_attachment(
+    db: &DbCache,
+    names: &Names,
+    id: &crate::attachment::AttachmentId,
+    output_path: &std::path::Path,
+) -> Result<Value> {
+    use crate::attachment::resolver;
+
+    let (shards, _) =
+        find_msg_shards(db, names, &id.chat, Some(id.create_time), Some(id.create_time)).await?;
+    let mut saw_row = false;
+    let mut fields: Option<FileAppmsg> = None;
+    for shard in &shards {
+        let Some((conn, _)) = db.open_query_conn(&shard.rel_key).await? else {
+            continue;
+        };
+        let table = shard.table.clone();
+        let (local_id, create_time) = (id.local_id, id.create_time);
+        let content: Option<String> = tokio::task::spawn_blocking(move || -> Result<Option<String>> {
+            let sql = format!(
+                "SELECT message_content, WCDB_CT_message_content FROM [{}]
+                 WHERE local_id = ?1 AND create_time = ?2 AND (local_type & 4294967295) = 49
+                 LIMIT 1",
+                table
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut rows = stmt.query(rusqlite::params![local_id, create_time])?;
+            match rows.next()? {
+                Some(row) => {
+                    let bytes = get_content_bytes(row, 0);
+                    let ct = row.get::<_, i64>(1).unwrap_or(0);
+                    Ok(Some(decompress_message(&bytes, ct)))
+                }
+                None => Ok(None),
+            }
+        })
+        .await??;
+        if let Some(content) = content {
+            saw_row = true;
+            fields = file_appmsg_fields(&content);
+            if fields.is_some() {
+                break;
+            }
+        }
+    }
+    if !saw_row {
+        anyhow::bail!(
+            "message not found: chat={} local_id={} create_time={} 没有对应的 appmsg 消息行",
+            id.chat,
+            id.local_id,
+            id.create_time
+        );
+    }
+    let file = fields.ok_or_else(|| {
+        anyhow::anyhow!(
+            "not a file message: chat={} local_id={} 的 appmsg 子类型不是 6",
+            id.chat,
+            id.local_id
+        )
+    })?;
+    if file.name.is_empty() {
+        anyhow::bail!("file message has no file name (<title> 为空)，无法在本地找文件");
+    }
+
+    let wxchat_base = db
+        .db_dir()
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("db_dir 没有 parent，无法推断 xwechat_files 根目录"))?
+        .to_path_buf();
+    let file_root = resolver::file_root_for(&wxchat_base);
+    let create_time = id.create_time;
+    let output_path = output_path.to_path_buf();
+
+    tokio::task::spawn_blocking(move || -> Result<Value> {
+        let candidates = resolver::list_file_candidates(&file_root, &file.name, create_time);
+        let body =
+            resolver::select_file_body(&candidates, file.size, file.md5.as_deref(), &file.name)?;
+        if let (Ok(a), Ok(b)) = (body.path.canonicalize(), output_path.canonicalize()) {
+            if a == b {
+                anyhow::bail!("输出路径就是 WeChat 的文件本体：{}", a.display());
+            }
+        }
+        let written = std::fs::copy(&body.path, &output_path).with_context(|| {
+            format!(
+                "复制文件失败：{} -> {}",
+                body.path.display(),
+                output_path.display()
+            )
+        })?;
+        // 同 q_extract：不要塞 `ok`，Response 会 flatten
+        let mut out = json!({
+            "kind": "file",
+            "name": file.name,
+            "source_path": body.path.display().to_string(),
+            "output": output_path.display().to_string(),
+            "output_size": written,
+            "matched_by": body.matched_by.as_str(),
+        });
+        if body.matched_by == resolver::FileMatchedBy::Md5 {
+            out["md5"] = json!(body.md5);
+        }
+        Ok(out)
+    })
+    .await?
+}
+
 /// 解析 `kinds` 参数到 `(AttachmentKind, lo32_local_type)` 列表。
-/// 当前只支持 image；命令名保留成 `attachments` 是为了后续扩到其他附件类型时不 break CLI。
+/// 支持 image 和 file（file = type 49 里 appmsg 子类型 6 的行，由 `q_attachments` 逐行过滤）。
 fn parse_attachment_kinds(
     kinds: Option<&[String]>,
 ) -> Result<Vec<(crate::attachment::AttachmentKind, i64)>> {
@@ -5833,12 +6140,13 @@ fn parse_attachment_kinds(
     for k in raw {
         let (kind, t): (AttachmentKind, i64) = match k.to_ascii_lowercase().as_str() {
             "image" | "img" => (AttachmentKind::Image, 3),
-            "voice" | "audio" | "video" | "file" => {
+            "file" => (AttachmentKind::File, 49),
+            "voice" | "audio" | "video" => {
                 anyhow::bail!(
-                    "当前只支持 image 提取；video/file/voice 的资源路径与 decoder 还没接通"
+                    "当前只支持 image / file；video/voice 的资源路径与 decoder 还没接通"
                 )
             }
-            other => anyhow::bail!("未知附件类型：{}（当前仅支持 image）", other),
+            other => anyhow::bail!("未知附件类型：{}（当前支持 image / file）", other),
         };
         if seen.insert(kind.as_str()) {
             out.push((kind, t));
