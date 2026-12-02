@@ -80,6 +80,7 @@ git pull (in ~/wx-cli)
                        ~/.local/bin/wx-login-tap.py                   -> rss-bridge/autostart/wx-login-tap.py
         wx daemon      stopped if it runs a replaced binary; `wx biz-articles -n 1` restarts it and proves it works
         bridge         daemon-reload; restarted if bridge.py, the unit or .env changed after it started
+        wx-notify, wx-messages   the same, for their own scripts and units (symlinks ~/.config/systemd/user/wx-*.service)
 ```
 
 ```
@@ -297,3 +298,61 @@ python notify.py --check             validate config and rules, print the rule l
 ### Privacy
 
 The website stores each notification's title and content in its `notification_logs` table, so the text of messages from tracked chats ends up on the server. Use `"content": false` for chats whose text should stay local.
+
+
+## wx-messages
+
+`messages.py` is the WeChat adapter of the website's `messages` app: it lets a caller (the panel, or an AI agent holding a service key) read your chats on need. The server stores no message content. It rings this bridge, the bridge runs `wx`, and the answer goes back in one POST and is dropped by the server.
+
+```
+reader (panel / agent with a key)  ->  POST {MESSAGES_URL}/api/read | conversations | search
+   -> messages service rings the bridge on the SSE stream it holds open
+        GET {MESSAGES_URL}/api/bridge/events?channel=wechat&account=<wxid>&label=<optional>
+        frame data: type "messages-request", request (16 hex), op, params (JSON object as a string)
+   -> messages.py runs the op in a worker thread (4 at a time, 16 may wait):
+        conversations   wx sessions -n N --json                       (with a query: all sessions filtered by name, plus wx contacts -q)
+        read            wx history <id> -n LIMIT+1 --json [--before T] [--after T]
+        search          wx search <query> --in <id>... -n N [--since DAY] [--until DAY] --json
+   <- POST {MESSAGES_URL}/api/bridge/answer   {"request", "ok": true, "result": ...} or {"request", "ok": false, "error": "..."}
+```
+
+It only opens connections; it never listens. A newer connection for the same account replaces the older one on the server. A `wx` call that fails (exit code not 0, or output that is not JSON) or takes longer than 30 s answers `ok: false` with one line (at most 500 characters) from `wx`'s stderr; the daemon keeps running. Frames of any other `data.type` are ignored.
+
+### What the ops map to
+
+- `conversations` (no query): the recent sessions as `{id: username, name, kind, last_at, unread, preview}`. `kind` from `chat_type`: `group`, `private`, `official_account` becomes `official`, anything else (`folded`) `other`. `preview` is the session summary cut to 200 characters.
+- `conversations` with `query`: `wx contacts` lists neither groups nor official accounts (measured), so the whole session list is filtered by name (case-insensitive substring), then `wx contacts -q` adds the people who have no session; a contacts-only row has no `last_at`/`unread`, and its `kind` comes from the id (`@chatroom` is `group`, `gh_` is `official`, else `private`).
+- `read`: `wx history <id>`. The id must be exact (`wx history` matches names fuzzily; a different chat in the answer is reported as `unknown conversation`). `since` (inclusive) and `until` (exclusive) are RFC 3339; `wx`'s cursors take unix seconds and are exclusive: `--before T` returns only newer rows, `--after T` only older ones, and both combine. So `since` is passed as `--before since-1` and `until` as `--after until`. The bridge asks for `limit + 1` rows, answers the newest `limit` ascending, and sets `truncated` when the extra row came back. Message `id` is `<timestamp>:<local_id>`; `kind` is `type_id` when it is one of `text image voice video sticker location link file card appmsg call system revoke`, else `other`; `text` is cut to 64,000 characters; `url` is passed when wx has one.
+- Direction (`out` = sent by you): in groups the row's `sender_username` equals your own wxid; in private chats wx has no `sender_username` and fills `sender` only for your own messages. `from` of an own message is `{id: <own wxid>, name}`; of a private message you received it is the chat itself. System rows have an empty sender.
+- `search`: `wx search`. It accepts local calendar days only (`YYYY-MM-DD`, inclusive; RFC 3339 and unix seconds are rejected), so `since`/`until` are converted to the laptop's local day and the exact seconds are applied to the rows afterwards. Rows come newest first from wx and are answered ascending. Search rows have neither `sender_username` nor `local_id`: `id` is `<timestamp>:<10 hex of a hash of the row>`, `from` is `{id: "", name: <sender>}`, and `direction` is always `in` (unknown, not a claim).
+
+### Configuration
+
+Read from `.env` (real environment wins). Also uses `WX_BIN`, `AUTH_TOKEN_URL` and `SITE_URL` as above.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `SITE_URL` | `https://xxxxxxyz.xyz` | origin |
+| `MESSAGES_SERVICE_KEY` | required | `xyzk_...` key with scope `messages:bridge` (that exact word; `messages:read`/`write` do not imply it) |
+| `AUTH_TOKEN_URL` | `{SITE_URL}/auth/token` | token exchange; set empty for no auth (local auth-off server) |
+| `MESSAGES_URL` | `{SITE_URL}/messages` | service origin plus path; set it to target a local server |
+| `MESSAGES_ACCOUNT` | the own wxid | account id declared to the server; default is derived from `db_dir` in `~/.wx-cli/config.json` (the path segment `<wxid>_<4 chars>` without the suffix) |
+| `MESSAGES_LABEL` | none | your name for the account, used only when the server creates the row |
+| `WX_BIN` | `wx` | wx binary |
+
+### Setup and checks
+
+1. Mint a service key with scope `messages:bridge` at `/auth/account.html`, put it in `.env` as `MESSAGES_SERVICE_KEY`.
+2. `python messages.py --check` prints the urls, the account and the own wxid, runs `wx --version`, and exits 1 on problems.
+3. `rss-bridge/deploy.sh` links and enables the systemd user unit `wx-messages.service` (restarted when `messages.py`, `bridge.py`, `.env` or the unit change); `rss-bridge/deploy.sh --check` reports it like the other units. Logs: `journalctl --user -u wx-messages -f`; a healthy start logs `subscribed to message requests`.
+4. In the panel the account shows as connected while the bridge holds its connection.
+
+Logs carry the op, the result count and the duration, never message text, names or ids at INFO level.
+
+### Privacy
+
+Message text passes through the website for the duration of one request and is not stored there. The service key decides who may read: a key with `messages:read` reaches only the conversations on the grants list you keep in the panel.
+
+### Tests
+
+`python -m unittest -v` (runs `test_messages.py` with a fake `wx` and an in-process fake server).

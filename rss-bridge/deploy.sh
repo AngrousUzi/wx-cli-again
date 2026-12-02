@@ -4,7 +4,7 @@
 # The checkout is the only source of truth. The systemd unit, the GNOME
 # autostart entries and wx-login-tap.py are symlinks into it, every `wx` on
 # PATH resolves to ~/.cargo/bin/wx, and this script rebuilds and restarts
-# whatever still runs old code (wx daemon, wx-rss-bridge, wx-notify). It also installs
+# whatever still runs old code (wx daemon, wx-rss-bridge, wx-notify, wx-messages). It also installs
 # itself as the checkout's post-merge hook, so `git pull` deploys (skip once: WX_NO_DEPLOY=1 git pull).
 #
 #   rss-bridge/deploy.sh            deploy: build, link, restart what is stale
@@ -28,6 +28,7 @@ HOOK_MARK="wx-cli deploy hook"
 LINKS=(
   "$HOME/.config/systemd/user/$UNIT|$BRIDGE/$UNIT"
   "$HOME/.config/systemd/user/wx-notify.service|$BRIDGE/wx-notify.service"
+  "$HOME/.config/systemd/user/wx-messages.service|$BRIDGE/wx-messages.service"
   "$HOME/.config/autostart/wechat.desktop|$BRIDGE/autostart/wechat.desktop"
   "$HOME/.config/autostart/wx-login-tap.desktop|$BRIDGE/autostart/wx-login-tap.desktop"
   "$HOME/.local/bin/wx-login-tap.py|$BRIDGE/autostart/wx-login-tap.py"
@@ -238,6 +239,7 @@ service_section() {
 
 service_section "$UNIT" "$BRIDGE/bridge.py" "$BRIDGE/.env" "$BRIDGE/$UNIT"
 service_section wx-notify.service "$BRIDGE/notify.py" "$BRIDGE/bridge.py" "$BRIDGE/.env"   "$BRIDGE/notify.json" "$BRIDGE/wx-notify.service"
+service_section wx-messages.service "$BRIDGE/messages.py" "$BRIDGE/bridge.py" "$BRIDGE/.env" "$BRIDGE/wx-messages.service"
 
 # ── git hook: pull = deploy ───────────────────────────────────────────────────
 section "post-merge hook"
