@@ -7,6 +7,12 @@ with one POST to `{MESSAGES_URL}/api/bridge/answer`. An `attachment` request is
 answered with the raw bytes in one POST to `{MESSAGES_URL}/api/bridge/file`
 instead (errors still go to the answer endpoint). The server stores nothing.
 
+A second thread runs `wx watch --json --interval N` as a child process and
+reports each poll cycle's new incoming messages (never the account's own) with
+one POST to `{MESSAGES_URL}/api/bridge/event`, where the server decides what
+notifies. The bridge applies no rules. MESSAGES_WATCH=0 turns the watcher off;
+a watcher failure is logged and restarted, never taking the bridge down.
+
 Opens connections only, never listens. Standard library only.
 
     python messages.py            run the daemon
@@ -17,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import hashlib
 import json
 import logging
@@ -31,6 +38,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -67,6 +75,16 @@ MAX_ID = 200
 MAX_URL = 2000
 MAX_ERROR = 500
 MAX_ATTACHMENT_NAME = 255
+
+# new-message watcher (`wx watch`); caps of POST /api/bridge/event
+EVENT_TIMEOUT = 30  # seconds, per event POST
+MAX_EVENTS = 100  # events per request (server cap)
+MAX_EVENT_TEXT = 4000  # characters of one event's text (server cap; longer texts are cut)
+MAX_EVENT_BODY = 1536 * 1024  # bytes per request, under the server's 2 MiB
+HEALTHY_RUN_SECONDS = 60  # a `wx watch` child that ran this long resets the restart backoff
+MAX_STREAM_BUFFER = 16 * 1024 * 1024  # chars; a buffer this large without a complete array is garbage
+DEFAULT_WATCH_INTERVAL_MS = 1500
+WATCH_OFF = frozenset(("0", "off", "false", "no"))
 
 KNOWN_KINDS = frozenset("text image voice video sticker location link file card appmsg call system revoke".split())
 ACCOUNT_RE = re.compile(r"^[A-Za-z0-9_.@-]{1,128}$")
@@ -124,6 +142,9 @@ class Config:
     account: str = ""
     label: str = ""
     own: str = ""  # the account's own wxid, used to mark direction; defaults to the account
+    watch: bool = True  # run the new-message watcher (MESSAGES_WATCH)
+    interval_ms: int = DEFAULT_WATCH_INTERVAL_MS  # `wx watch --interval` (WATCH_INTERVAL_MS)
+    interval_raw: str = ""  # WATCH_INTERVAL_MS as given, when it is not a number
 
     @classmethod
     def from_env(cls, environ=None, wx_config_path: Optional[str] = None) -> "Config":
@@ -135,6 +156,13 @@ class Config:
         # the own wxid is what `sender_username` carries for the user's own group
         # messages; an explicit MESSAGES_ACCOUNT does not change it
         own = derived or account
+        raw_interval = (env.get("WATCH_INTERVAL_MS") or "").strip()
+        interval, interval_raw = DEFAULT_WATCH_INTERVAL_MS, ""
+        if raw_interval:
+            try:
+                interval = int(raw_interval)
+            except ValueError:
+                interval_raw = raw_interval
         return cls(
             site_url=site,
             service_key=(env.get("MESSAGES_SERVICE_KEY") or "").strip(),
@@ -146,6 +174,9 @@ class Config:
             account=account,
             label=(env.get("MESSAGES_LABEL") or "").strip(),
             own=own,
+            watch=(env.get("MESSAGES_WATCH") or "").strip().lower() not in WATCH_OFF,
+            interval_ms=interval,
+            interval_raw=interval_raw,
         )
 
     @property
@@ -162,6 +193,11 @@ class Config:
             q["label"] = self.label
         return self.messages_url + "/api/bridge/events?" + urllib.parse.urlencode(q)
 
+    @property
+    def event_url(self) -> str:
+        q = {"channel": CHANNEL, "account": self.account}
+        return self.messages_url + "/api/bridge/event?" + urllib.parse.urlencode(q)
+
     def problems(self) -> List[str]:
         out = []
         if not self.messages_url:
@@ -172,6 +208,11 @@ class Config:
             out.append("no account: set MESSAGES_ACCOUNT or let wx's ~/.wx-cli/config.json db_dir name the own wxid")
         elif not ACCOUNT_RE.match(self.account):
             out.append("account %r does not match %s" % (self.account, ACCOUNT_RE.pattern))
+        if self.watch:
+            if self.interval_raw:
+                out.append("invalid WATCH_INTERVAL_MS=%r" % self.interval_raw)
+            elif self.interval_ms < 100:
+                out.append("WATCH_INTERVAL_MS must be at least 100")
         return out
 
 
@@ -634,6 +675,237 @@ def run_op(cfg: Config, info: dict) -> Tuple[dict, int]:
         return {"request": request, "ok": False, "error": one_line("bridge error: %s" % e.__class__.__name__)}, 0
 
 
+# -- new-message watcher ----------------------------------------------------------------
+
+class StreamDecoder:
+    """Incremental decoder for a stream of concatenated JSON documents (here:
+    the pretty-printed arrays `wx watch --json` prints). feed() takes text
+    chunks cut anywhere and returns the list of every array completed so far.
+    Non-array documents and stray text between documents are skipped. (The same
+    decoder as notify.py's, which goes away with notify.py.)"""
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._dec = json.JSONDecoder()
+
+    def feed(self, chunk: str) -> List[list]:
+        self._buf += chunk
+        out: List[list] = []
+        while True:
+            self._buf = self._buf.lstrip()
+            if not self._buf:
+                break
+            if self._buf[0] not in "[{":
+                # stray text: resynchronize on the next line that starts a document
+                idx = -1
+                for marker in ("\n[", "\n{"):
+                    j = self._buf.find(marker)
+                    if j != -1 and (idx == -1 or j < idx):
+                        idx = j
+                self._buf = self._buf[idx + 1:] if idx != -1 else ""
+                continue
+            try:
+                doc, end = self._dec.raw_decode(self._buf)
+            except ValueError:
+                if len(self._buf) > MAX_STREAM_BUFFER:
+                    log.warning("dropping %d chars of undecodable stream data", len(self._buf))
+                    self._buf = ""
+                break  # incomplete (or broken) document: wait for more data
+            self._buf = self._buf[end:]
+            if isinstance(doc, list):
+                out.append(doc)
+        return out
+
+
+def is_own_message(msg: dict, own: str) -> bool:
+    """Private chat: wx leaves `sender` empty for the contact and fills it for
+    the account itself. Group: the account's message carries its wxid in
+    `sender_username`."""
+    if msg.get("is_group"):
+        return bool(own) and _s(msg.get("sender_username")) == own
+    return bool(_s(msg.get("sender")).strip())
+
+
+def _has_control(text: str) -> bool:
+    return any(unicodedata.category(c) == "Cc" for c in text)
+
+
+def map_watch_message(msg, own: str, now: Optional[float] = None) -> Optional[dict]:
+    """One `wx watch` message -> one event of POST /api/bridge/event, or None
+    for the account's own message and for a row the server would refuse (no
+    usable conversation id)."""
+    if not isinstance(msg, dict):
+        return None
+    conversation = _s(msg.get("username"))
+    if not conversation or len(conversation) > MAX_ID or _has_control(conversation):
+        return None
+    if is_own_message(msg, own):
+        return None
+    group = bool(msg.get("is_group"))
+    sender = ""
+    if group:
+        sender = _s(msg.get("sender")).strip() or _s(msg.get("sender_username"))
+    ts = _i(msg.get("timestamp"))
+    if ts <= 0:
+        ts = int(time.time() if now is None else now)
+    return {
+        "conversation": conversation,
+        "conversation_name": cut(_s(msg.get("chat")), MAX_NAME),
+        "group": group,
+        "sender": cut(sender, MAX_NAME),
+        "text": cut(_s(msg.get("content")), MAX_EVENT_TEXT),
+        "sent_at": rfc3339(ts),
+    }
+
+
+def event_bodies(events: List[dict]) -> List[Tuple[bytes, int]]:
+    """Events -> request bodies of at most MAX_EVENTS events and about
+    MAX_EVENT_BODY bytes each, in order. Returns (body, event count) pairs."""
+    out: List[Tuple[bytes, int]] = []
+    chunk: List[bytes] = []
+    size = 0
+    for ev in events:
+        data = json.dumps(ev, ensure_ascii=False).encode("utf-8")
+        if chunk and (len(chunk) >= MAX_EVENTS or size + len(data) + 1 > MAX_EVENT_BODY):
+            out.append((b'{"events":[' + b",".join(chunk) + b"]}", len(chunk)))
+            chunk, size = [], 0
+        chunk.append(data)
+        size += len(data) + 1
+    if chunk:
+        out.append((b'{"events":[' + b",".join(chunk) + b"]}", len(chunk)))
+    return out
+
+
+class Watcher:
+    """Runs `wx watch --json` as a child, restarts it with backoff when it
+    exits, and posts each cycle's new incoming messages to the server. Nothing
+    of a message is logged, only counts and statuses."""
+
+    def __init__(self, cfg: Config, tokens: TokenSource):
+        self.cfg = cfg
+        self.tokens = tokens
+        self.stop_event = threading.Event()
+        self._child: Optional[subprocess.Popen] = None
+        self._child_lock = threading.Lock()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self.run, name="watch", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self.stop_event.set()
+        with self._child_lock:
+            child = self._child
+        if child is not None and child.poll() is None:
+            try:
+                child.terminate()
+            except OSError:
+                pass
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+
+    def post_events(self, body: bytes) -> None:
+        for attempt in (1, 2):
+            headers = {"User-Agent": USER_AGENT, "Content-Type": "application/json"}
+            token = self.tokens.get()
+            if token:
+                headers["Authorization"] = "Bearer " + token
+            req = urllib.request.Request(self.cfg.event_url, data=body, method="POST", headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=EVENT_TIMEOUT) as resp:
+                    resp.read()
+                return
+            except urllib.error.HTTPError as e:
+                text = e.read(300).decode("utf-8", errors="replace")
+                if e.code == 401 and attempt == 1:
+                    log.warning("event post got 401, refreshing token and retrying once")
+                    self.tokens.invalidate()
+                    continue
+                raise PushError("event post failed: HTTP %s %s" % (e.code, one_line(text, 200)), e.code)
+            except PushError:
+                raise
+            except Exception as e:
+                raise PushError("event post failed: %s" % e.__class__.__name__)
+
+    def handle_batch(self, messages: list) -> None:
+        events = [ev for ev in (map_watch_message(m, self.cfg.own) for m in messages) if ev is not None]
+        if not events:
+            return
+        sent = 0
+        for body, count in event_bodies(events):
+            try:
+                self.post_events(body)
+                sent += count
+            except PushError as e:
+                hint = ""
+                if e.status == 404:
+                    hint = " (the server has no row for this account yet: the events stream creates it)"
+                elif e.status == 403 and "1010" in str(e):
+                    hint = " (Cloudflare 1010: the User-Agent was blocked)"
+                elif e.status == 403:
+                    hint = " (the service key probably lacks scope messages:bridge)"
+                log.warning("%s%s; %d event(s) dropped", e, hint, count)
+        log.info("events: %d new incoming of %d, %d sent", len(events), len(messages), sent)
+
+    def _run_child(self) -> None:
+        cmd = [self.cfg.wx_bin, "watch", "--json", "--interval", str(self.cfg.interval_ms)]
+        log.info("starting %s", " ".join(cmd))
+        try:
+            child = subprocess.Popen(cmd, stdout=subprocess.PIPE)  # stderr inherited
+        except OSError as e:
+            log.error("cannot run wx watch: %s (set WX_BIN or put it on PATH)", e)
+            return
+        with self._child_lock:
+            self._child = child
+        if self.stop_event.is_set():
+            child.terminate()
+        decoder = StreamDecoder()
+        text = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        try:
+            while True:
+                data = child.stdout.read1(65536)
+                if not data:
+                    break
+                for batch in decoder.feed(text.decode(data)):
+                    try:
+                        self.handle_batch(batch)
+                    except Exception:
+                        log.exception("event batch failed")
+        finally:
+            with self._child_lock:
+                self._child = None
+            try:
+                child.stdout.close()
+            except OSError:
+                pass
+            if child.poll() is None:
+                child.terminate()
+            try:
+                code = child.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                code = child.wait()
+            if not self.stop_event.is_set():
+                log.warning("wx watch exited with code %s", code)
+
+    def run(self) -> None:
+        backoff = BACKOFF_INITIAL
+        while not self.stop_event.is_set():
+            started = time.monotonic()
+            try:
+                self._run_child()
+            except Exception:  # the watcher must never take the bridge down
+                log.exception("watcher crashed")
+            if self.stop_event.is_set():
+                break
+            if time.monotonic() - started >= HEALTHY_RUN_SECONDS:
+                backoff = BACKOFF_INITIAL
+            log.warning("restarting wx watch in %.0fs", backoff)
+            self.stop_event.wait(backoff)
+            backoff = min(backoff * 2, BACKOFF_MAX)
+
+
 # -- daemon ---------------------------------------------------------------------------
 
 def abort_response(response) -> None:
@@ -647,7 +919,8 @@ def abort_response(response) -> None:
 
 
 class Bridge:
-    """SSE subscribe loop + a bounded pool that runs the requests."""
+    """SSE subscribe loop + a bounded pool that runs the requests, and the
+    new-message watcher beside them (unless MESSAGES_WATCH=0)."""
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -660,15 +933,22 @@ class Bridge:
         self._response_lock = threading.Lock()
         self._consecutive_401 = 0
         self._thread: Optional[threading.Thread] = None
+        self.watcher: Optional[Watcher] = Watcher(cfg, self.tokens) if cfg.watch else None
 
     # lifecycle
     def start(self) -> None:
         self._thread = threading.Thread(target=self._subscribe_loop, name="subscribe", daemon=True)
         self._thread.start()
         log.info("messages bridge started, channel=%s, %s", CHANNEL, self.cfg.messages_url)
+        if self.watcher is not None:
+            self.watcher.start()
+        else:
+            log.info("new-message watcher off (MESSAGES_WATCH)")
 
     def stop(self) -> None:
         self.stop_event.set()
+        if self.watcher is not None:
+            self.watcher.stop()
         with self._response_lock:
             response = self._response
         if response is not None:
@@ -913,6 +1193,8 @@ def run_check(cfg: Config) -> int:
     bad = list(cfg.problems())
     print("events url: %s" % cfg.events_url)
     print("answer url: %s" % cfg.answer_url)
+    print("event url:  %s" % cfg.event_url)
+    print("watcher:    %s" % ("on, wx watch --interval %d" % cfg.interval_ms if cfg.watch else "off (MESSAGES_WATCH)"))
     print("token url:  %s" % (cfg.auth_token_url or "(none, no Authorization header)"))
     print("account:    %s (own wxid: %s)" % (cfg.account or "(unset)", cfg.own or "(unknown)"))
     print("label:      %s" % (cfg.label or "(none)"))

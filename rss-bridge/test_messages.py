@@ -1,6 +1,6 @@
 """Tests for messages.py. A fake `wx` (a tiny script printing invented fixtures)
-and an in-process fake server (SSE endpoint + answer endpoint). No real network
-beyond 127.0.0.1, no real chats."""
+and an in-process fake server (SSE endpoint + answer and event endpoints). No
+real network beyond 127.0.0.1, no real chats: every message text is made up."""
 
 import json
 import os
@@ -102,6 +102,41 @@ def fake_extract(argv):
                           "output": out, "output_size": len(data), "matched_by": "md5", "md5": "cd" * 16}))
 
 
+def wrow(username, chat, content, is_group=False, sender="", sender_username="", ts=1796202000):
+    """One message as `wx watch --json` prints it."""
+    r = {"chat": chat, "username": username, "is_group": is_group,
+         "chat_type": "group" if is_group else "private", "timestamp": ts, "time": "09:00",
+         "sender": sender, "content": content, "type": "text", "type_id": "text"}
+    if is_group:
+        r.update(sender_username=sender_username, sender_contact_display=sender, sender_group_nickname="")
+    return r
+
+
+WATCH_CYCLES = [
+    [wrow(GROUP, "Family", "dinner at seven?", True, "Bob", "wxid_bob"),
+     wrow(GROUP, "Family", "fine by me", True, "Me", OWN),
+     wrow(FRIEND, "Alice", "are you free?")],
+    [wrow(FRIEND, "Alice", "my own reply", sender="Me"),
+     wrow(FRIEND, "Alice", "code 123456", ts=1796202060)],
+]
+
+
+def fake_watch(argv):
+    """Emulates `wx watch --json --interval N`: a status line on stderr, then one
+    pretty-printed array per cycle (FAKE_WX_WATCH names a JSON file holding the
+    cycles), then an exit with FAKE_WX_WATCH_EXIT (default 0)."""
+    sys.stderr.write("watching session.db(+wal) (poll %sms)\n" % argv[argv.index("--interval") + 1])
+    path = os.environ.get("FAKE_WX_WATCH")
+    cycles = []
+    if path:
+        with open(path, encoding="utf-8") as f:
+            cycles = json.load(f)
+    for cycle in cycles:
+        sys.stdout.write(json.dumps(cycle, ensure_ascii=False, indent=2) + "\n")
+        sys.stdout.flush()
+    sys.exit(int(os.environ.get("FAKE_WX_WATCH_EXIT", "0")))
+
+
 def history_doc(username, chat, chat_type, rows):
     return {"chat": chat, "chat_type": chat_type, "count": len(rows), "is_group": chat_type == "group",
             "messages": rows, "meta": {}, "username": username}
@@ -151,6 +186,8 @@ elif cmd == "history":
     t.fake_history(argv)
 elif cmd == "extract":
     t.fake_extract(argv)
+elif cmd == "watch":
+    t.fake_watch(argv)
 elif cmd == "search":
     print(json.dumps({"count": 3, "keyword": argv[1], "meta": {}, "results": [
         {"chat": "Family", "content": "newer hit", "sender": "Bob", "source": "", "time": "", "timestamp": 1500,
@@ -257,11 +294,13 @@ class Base(unittest.TestCase):
         self.log = os.path.join(self.tmpdir.name, "calls.log")
         open(self.log, "w").close()
         self.wx = make_wx(self.tmpdir.name, self.log)
+        # the watcher has its own tests (WatcherTest); here it stays off
         self.cfg = messages.Config(wx_bin=self.wx, account=OWN, own=OWN, auth_token_url="",
-                                   messages_url="http://127.0.0.1:1/messages")
+                                   messages_url="http://127.0.0.1:1/messages", watch=False)
 
     def tearDown(self):
-        os.environ.pop("FAKE_WX_MODE", None)
+        for name in ("FAKE_WX_MODE", "FAKE_WX_WATCH", "FAKE_WX_WATCH_EXIT"):
+            os.environ.pop(name, None)
         self.tmpdir.cleanup()
 
     def calls(self):
@@ -314,6 +353,21 @@ class ConfigTest(unittest.TestCase):
     def test_bad_account(self):
         c = messages.Config.from_env({"MESSAGES_ACCOUNT": "bad id", "AUTH_TOKEN_URL": ""}, "x")
         self.assertTrue(c.problems())
+
+    def test_watch_switch_and_interval(self):
+        base = {"MESSAGES_ACCOUNT": "wxid_a", "AUTH_TOKEN_URL": "", "SITE_URL": "https://s.example"}
+        c = messages.Config.from_env(base, "x")
+        self.assertEqual((c.watch, c.interval_ms, c.problems()), (True, 1500, []))
+        self.assertEqual(c.event_url, "https://s.example/messages/api/bridge/event?channel=wechat&account=wxid_a")
+        for off in ("0", "off", "False", " no "):
+            self.assertFalse(messages.Config.from_env(dict(base, MESSAGES_WATCH=off), "x").watch)
+        self.assertTrue(messages.Config.from_env(dict(base, MESSAGES_WATCH="1"), "x").watch)
+        c = messages.Config.from_env(dict(base, WATCH_INTERVAL_MS="800"), "x")
+        self.assertEqual(c.interval_ms, 800)
+        self.assertIn("WATCH_INTERVAL_MS", " ".join(messages.Config.from_env(dict(base, WATCH_INTERVAL_MS="abc"), "x").problems()))
+        self.assertIn("at least 100", " ".join(messages.Config.from_env(dict(base, WATCH_INTERVAL_MS="50"), "x").problems()))
+        # with the watcher off its interval is not checked
+        self.assertEqual(messages.Config.from_env(dict(base, MESSAGES_WATCH="0", WATCH_INTERVAL_MS="abc"), "x").problems(), [])
 
 
 class OpsTest(Base):
@@ -910,6 +964,180 @@ class AttachmentUploadTest(DaemonBase):
         _, headers, body = self.answer()
         self.assertEqual((headers["authorization"], headers["x-messages-name"], body),
                          ("Bearer tok2", "a%20b.txt", FILE_BYTES))
+
+
+class WatchMappingTest(unittest.TestCase):
+    def test_incoming_group_and_private(self):
+        ev = messages.map_watch_message(WATCH_CYCLES[0][0], OWN)
+        self.assertEqual(ev, {"conversation": GROUP, "conversation_name": "Family", "group": True, "sender": "Bob",
+                              "text": "dinner at seven?", "sent_at": "2026-12-02T09:00:00Z"})
+        ev = messages.map_watch_message(WATCH_CYCLES[0][2], OWN)
+        self.assertEqual(ev, {"conversation": FRIEND, "conversation_name": "Alice", "group": False, "sender": "",
+                              "text": "are you free?", "sent_at": "2026-12-02T09:00:00Z"})
+
+    def test_own_messages_are_dropped(self):
+        self.assertIsNone(messages.map_watch_message(WATCH_CYCLES[0][1], OWN))  # group: own wxid
+        self.assertIsNone(messages.map_watch_message(WATCH_CYCLES[1][0], OWN))  # private: sender filled
+        # without a known own wxid a group message is reported
+        self.assertIsNotNone(messages.map_watch_message(WATCH_CYCLES[0][1], ""))
+
+    def test_group_sender_falls_back_to_the_wxid(self):
+        ev = messages.map_watch_message(wrow(GROUP, "Family", "hi", True, "", "wxid_bob"), OWN)
+        self.assertEqual(ev["sender"], "wxid_bob")
+
+    def test_cuts_to_the_server_caps(self):
+        ev = messages.map_watch_message(wrow(GROUP, "n" * 300, "x" * 5000, True, "s" * 300, "wxid_s"), OWN)
+        self.assertEqual((len(ev["conversation_name"]), len(ev["sender"]), len(ev["text"])), (200, 200, 4000))
+
+    def test_unusable_rows_are_dropped(self):
+        for bad in ("", "a" * 201, "a\nb"):
+            self.assertIsNone(messages.map_watch_message(wrow(bad, "X", "hi"), OWN))
+        self.assertIsNone(messages.map_watch_message("not a dict", OWN))
+
+    def test_missing_timestamp_uses_now(self):
+        row = wrow(FRIEND, "Alice", "hi")
+        del row["timestamp"]
+        self.assertEqual(messages.map_watch_message(row, OWN, now=1796202000)["sent_at"], "2026-12-02T09:00:00Z")
+
+    def test_event_bodies_split_by_count_and_size(self):
+        events = [messages.map_watch_message(wrow(FRIEND, "Alice", "m%d" % i), OWN) for i in range(250)]
+        bodies = messages.event_bodies(events)
+        self.assertEqual([n for _, n in bodies], [100, 100, 50])
+        self.assertEqual(json.loads(bodies[2][0].decode("utf-8"))["events"][-1]["text"], "m249")
+        big = [messages.map_watch_message(wrow(FRIEND, "Alice", "验" * 4000), OWN) for _ in range(200)]
+        bodies = messages.event_bodies(big)
+        self.assertTrue(all(len(b) <= messages.MAX_EVENT_BODY + 64 for b, _ in bodies))
+        self.assertEqual(sum(n for _, n in bodies), 200)
+        self.assertEqual(messages.event_bodies([]), [])
+
+
+class StreamDecoderTest(unittest.TestCase):
+    def test_arrays_cut_anywhere_and_stray_text(self):
+        text = "watching...\n" + json.dumps(WATCH_CYCLES[0], indent=2) + "\n" + json.dumps({"x": 1}) + \
+            "\n" + json.dumps(WATCH_CYCLES[1], indent=2)
+        d = messages.StreamDecoder()
+        got = []
+        for i in range(0, len(text), 7):
+            got += d.feed(text[i:i + 7])
+        self.assertEqual(got, WATCH_CYCLES)
+
+
+class WatcherTest(Base):
+    def setUp(self):
+        super().setUp()
+        self.server = FakeServer()
+        self.addCleanup(self.server.close)
+        self.cfg.messages_url = self.server.base
+        self.cfg.watch = True
+        self.cfg.interval_ms = 200
+        cycles = os.path.join(self.tmpdir.name, "cycles.json")
+        with open(cycles, "w", encoding="utf-8") as f:
+            json.dump(WATCH_CYCLES, f, ensure_ascii=False)
+        os.environ["FAKE_WX_WATCH"] = cycles
+
+    def events(self, n, timeout=10):
+        out = []
+        for _ in range(n):
+            out.append(self.server.answers.get(timeout=timeout))
+        return out
+
+    def test_each_cycle_posts_its_incoming_messages(self):
+        with mock.patch.object(messages, "BACKOFF_INITIAL", 60), self.assertLogs("wx-messages", "INFO") as logs:
+            w = messages.Watcher(self.cfg, messages.TokenSource("", ""))
+            w.start()
+            self.addCleanup(w.stop)
+            (p1, h1, b1), (p2, _, b2) = self.events(2)
+        self.assertEqual(self.calls()[0], ["watch", "--json", "--interval", "200"])
+        self.assertEqual(p1, "/messages/api/bridge/event?channel=wechat&account=wxid_me")
+        self.assertEqual((h1["Content-Type"], h1["User-Agent"]), ("application/json", messages.USER_AGENT))
+        self.assertNotIn("Authorization", h1)
+        self.assertEqual([(e["conversation"], e["sender"], e["text"]) for e in b1["events"]],
+                         [(GROUP, "Bob", "dinner at seven?"), (FRIEND, "", "are you free?")])
+        self.assertEqual([e["text"] for e in b2["events"]], ["code 123456"])
+        self.assertEqual(b2["events"][0]["sent_at"], "2026-12-02T09:01:00Z")
+        # counts only: no message text in the log
+        joined = "\n".join(logs.output)
+        self.assertIn("events: 2 new incoming of 3, 2 sent", joined)
+        for m in ("dinner", "free", "123456", "Bob"):
+            self.assertNotIn(m, joined)
+
+    def test_a_cycle_of_own_messages_posts_nothing(self):
+        w = messages.Watcher(self.cfg, messages.TokenSource("", ""))
+        w.handle_batch([WATCH_CYCLES[0][1], WATCH_CYCLES[1][0]])
+        self.assertTrue(self.server.answers.empty())
+
+    def test_401_refreshes_the_token_once(self):
+        tokens = mock.Mock()
+        tokens.get.side_effect = ["tok1", "tok2"]
+        self.server.answer_status[:] = [401, 200]
+        w = messages.Watcher(self.cfg, tokens)
+        w.handle_batch(WATCH_CYCLES[0])
+        tokens.invalidate.assert_called_once()
+        _, headers, body = self.events(1)[0]
+        self.assertEqual(headers["Authorization"], "Bearer tok2")
+        self.assertEqual(len(body["events"]), 2)
+
+    def test_a_refused_post_is_logged_and_dropped(self):
+        self.server.answer_status[:] = [404]
+        w = messages.Watcher(self.cfg, messages.TokenSource("", ""))
+        with self.assertLogs("wx-messages", "WARNING") as logs:
+            w.handle_batch(WATCH_CYCLES[0])  # never raises
+        joined = "\n".join(logs.output)
+        self.assertIn("HTTP 404", joined)
+        self.assertIn("2 event(s) dropped", joined)
+        self.assertNotIn("dinner", joined)
+
+    def test_wx_watch_exiting_is_restarted(self):
+        os.environ["FAKE_WX_WATCH"] = ""
+        os.environ["FAKE_WX_WATCH_EXIT"] = "3"
+        with mock.patch.object(messages, "BACKOFF_INITIAL", 0.05), self.assertLogs("wx-messages", "WARNING"):
+            w = messages.Watcher(self.cfg, messages.TokenSource("", ""))
+            w.start()
+            deadline = time.time() + 10
+            while len([c for c in self.calls() if c[0] == "watch"]) < 2 and time.time() < deadline:
+                time.sleep(0.05)
+            w.stop()
+        self.assertGreaterEqual(len([c for c in self.calls() if c[0] == "watch"]), 2)
+
+    def test_a_crash_inside_the_watcher_is_restarted(self):
+        w = messages.Watcher(self.cfg, messages.TokenSource("", ""))
+        runs = []
+
+        def boom():
+            runs.append(1)
+            if len(runs) >= 3:
+                w.stop_event.set()
+            raise RuntimeError("invented failure")
+
+        with mock.patch.object(messages, "BACKOFF_INITIAL", 0.01), mock.patch.object(w, "_run_child", boom), \
+                self.assertLogs("wx-messages", "ERROR"):
+            w.run()  # returns instead of raising
+        self.assertEqual(len(runs), 3)
+
+    def test_missing_wx_binary_never_raises(self):
+        self.cfg.wx_bin = os.path.join(self.tmpdir.name, "no-such-wx")
+        w = messages.Watcher(self.cfg, messages.TokenSource("", ""))
+        with self.assertLogs("wx-messages", "ERROR"):
+            w._run_child()
+
+
+class BridgeWithWatcherTest(DaemonBase):
+    def test_bridge_answers_while_the_watcher_fails(self):
+        os.environ["FAKE_WX_WATCH_EXIT"] = "3"
+        self.cfg.watch = True
+        with mock.patch.object(messages, "BACKOFF_INITIAL", 0.05), self.assertLogs("wx-messages", "INFO"):
+            self.start()
+            self.assertIsNotNone(self.bridge.watcher)
+            self.server.ring("4444444444444444", "conversations", {"limit": 2})
+            path, _, body = self.answer()
+        self.assertEqual((path, body["request"], body["ok"]), ("/messages/api/bridge/answer", "4444444444444444", True))
+
+    def test_watcher_off_runs_no_wx_watch(self):
+        self.start()
+        self.assertIsNone(self.bridge.watcher)
+        self.server.ring("5555555555555555", "conversations", {"limit": 2})
+        self.answer()
+        self.assertNotIn("watch", [c[0] for c in self.calls()])
 
 
 if __name__ == "__main__":
