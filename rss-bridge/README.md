@@ -186,8 +186,9 @@ after a click.
 
 **QR upload.** When WeChat is not logged in and shows no button 45 s after start
 (or after the last click), or the button stays green after 3 clicks, the script
-POSTs a PNG to `{SITE_URL}/transfer/api/items` (multipart `file` +
-`ttl_seconds`): the login-sized focused-window shot, else the top-left `--crop` of
+POSTs a PNG to `{SITE_URL}/transfer/api/items` (multipart `file`,
+`ttl_seconds` and `notify=always`, so the notification comes through during a
+focus block too): the login-sized focused-window shot, else the top-left `--crop` of
 the full screen. The transfer service nudges your other devices, so open
 `/transfer/` on the phone and scan the QR from there. It re-uploads when the
 picture changes (the QR refreshed) or every 5 minutes, never more often than every

@@ -254,6 +254,7 @@ class UploadTest(unittest.TestCase):
         boundary = ctype.split("boundary=", 1)[1].encode()
         self.assertTrue(req.data.startswith(b"--" + boundary + b"\r\n"))
         self.assertIn(b'name="ttl_seconds"\r\n\r\n1800\r\n', req.data)
+        self.assertIn(b'name="notify"\r\n\r\nalways\r\n', req.data)
         self.assertRegex(req.data, rb'filename="wechat-login-qr-\d{6}\.png"')
         self.assertIn(b"\x89PNG", req.data)
         self.assertEqual(seen["timeout"], tap.UPLOAD_TIMEOUT)

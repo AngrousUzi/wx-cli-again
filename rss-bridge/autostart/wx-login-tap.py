@@ -466,7 +466,9 @@ def _error_body(e):
 
 
 class TransferUploader:
-    """Uploads screenshots to {SITE_URL}/transfer/api/items as personal file items.
+    """Uploads screenshots to {SITE_URL}/transfer/api/items as personal file items,
+    with `notify=always`: the notification for a login picture comes through
+    during a focus block too, because the QR code expires.
     After each upload() `last_status` (HTTP code or None) and `last_body` hold the answer."""
 
     def __init__(self, reupload=300, environ=None, env_path=ENV_PATH):
@@ -512,7 +514,8 @@ class TransferUploader:
             buf = io.BytesIO()
             image.save(buf, format="PNG")
             data = buf.getvalue()
-            body, boundary = multipart_body({"ttl_seconds": str(self.ttl)}, "file", filename, data, "image/png")
+            body, boundary = multipart_body(
+                {"ttl_seconds": str(self.ttl), "notify": "always"}, "file", filename, data, "image/png")
             req = urllib.request.Request(self.endpoint, data=body, method="POST", headers={
                 "Authorization": f"Bearer {self.key}",
                 "User-Agent": USER_AGENT,
