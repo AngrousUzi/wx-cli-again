@@ -439,5 +439,5 @@ macOS 取钥依赖本机 Terminal 的 `task_for_pid` / 调试能力，**与是�
 
 ## Bridges
 
-The `rss-bridge/` folder holds sibling daemons that run on top of `wx`: the Obsidian RSS bridge and `wx-notify`, which pushes website notifications for tracked chats.
-Setup for wx-notify: [rss-bridge/README.md#wx-notify](rss-bridge/README.md#wx-notify).
+The `rss-bridge/` folder holds sibling daemons that run on top of `wx`: the Obsidian RSS bridge; `wx-messages`, which answers the website's messages app and reports new incoming messages so the website can notify you; and `wx-notify`, which pushes website notifications for the chats in its own rules file until you switch over to wx-messages.
+Setup: [rss-bridge/README.md#wx-messages](rss-bridge/README.md#wx-messages), [rss-bridge/README.md#wx-notify](rss-bridge/README.md#wx-notify); switching: [rss-bridge/README.md#switching-over-from-wx-notify](rss-bridge/README.md#switching-over-from-wx-notify).

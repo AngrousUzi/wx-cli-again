@@ -80,7 +80,9 @@ git pull (in ~/wx-cli)
                        ~/.local/bin/wx-login-tap.py                   -> rss-bridge/autostart/wx-login-tap.py
         wx daemon      stopped if it runs a replaced binary; `wx biz-articles -n 1` restarts it and proves it works
         bridge         daemon-reload; restarted if bridge.py, the unit or .env changed after it started
-        wx-notify, wx-messages   the same, for their own scripts and units (symlinks ~/.config/systemd/user/wx-*.service)
+        wx-notify, wx-messages   the same, for their own scripts and units (symlinks ~/.config/systemd/user/wx-*.service);
+                                 WX_NOTIFY=off in .env: wx-notify is stopped and disabled instead (its link stays),
+                                 notes when wx-notify and the wx-messages watcher both run
 ```
 
 ```
@@ -228,6 +230,8 @@ the screen is locked.
 
 `notify.py` pushes a website notification whenever a tracked contact or group sends a message.
 
+It is being replaced by the wx-messages watcher (below), where the website's messages page keeps the rules instead of `notify.json`. Both are on until you switch over by hand ("Switching over from wx-notify"); `notify.py`, `notify.json` and `wx-notify.service` stay as they are.
+
 ```
 wx watch --json --interval 1500     (child process, prints one JSON array per poll cycle with new messages)
         |
@@ -238,7 +242,7 @@ notify.py   drop own messages -> match rules -> one push per chat
 POST {SITE_URL}/notification/push   (Authorization: Bearer <token from the service key>)
 ```
 
-`wx watch` keeps its own baseline in `~/.wx-cli/watch_state.json`, so a restart does not replay old messages. If the child exits, `notify.py` restarts it with exponential backoff. A failed push is logged and its batch dropped (no retry queue).
+`wx watch` keeps its own baseline in `~/.wx-cli/watch_state.json`, so a restart does not replay old messages. It reads the file once when it starts and writes it after every cycle; a second `wx watch` (the wx-messages watcher) writes the same file, so a watcher that restarts takes the other's last baseline and does not see the messages the other already reported in between. If the child exits, `notify.py` restarts it with exponential backoff. A failed push is logged and its batch dropped (no retry queue).
 
 ### Rules file
 
@@ -259,7 +263,7 @@ POST {SITE_URL}/notification/push   (Authorization: Bearer <token from the servi
 - `self` (optional): your own wx username. Group messages whose `sender_username` equals it are dropped. Without it nothing is dropped in groups.
 - `self_names` (optional): display names used for @-mention detection (`@Andy` anywhere in the message text).
 - `chats[].match`: compared exactly against the chat `username` (`wxid_...`, `...@chatroom`) first, then the display name (`chat`).
-- `chats[].content` (default `true`): `false` sends only the title and `N 条新消息`.
+- `chats[].content` (default `true`): `false` sends the title and `N 条新消息` (the count), not the texts.
 - `chats[].mention_only` (default `false`): for groups, notify only when the message contains `@<one of self_names>`. Without `self_names` such a rule never fires (`--check` warns).
 - In 1:1 chats, messages you sent yourself are dropped (wx fills `sender` only for them).
 
@@ -302,7 +306,7 @@ The website stores each notification's title and content in its `notification_lo
 
 ## wx-messages
 
-`messages.py` is the WeChat adapter of the website's `messages` app: it lets a caller (the panel, or an AI agent holding a service key) read your chats on need. The server stores no message content. It rings this bridge, the bridge runs `wx`, and the answer goes back in one POST and is dropped by the server.
+`messages.py` is the WeChat adapter of the website's `messages` app: it lets a caller (the panel, or an AI agent holding a service key) read your chats on need. The server stores no message content. It rings this bridge, the bridge runs `wx`, and the answer goes back in one POST and is dropped by the server. It also reports new incoming messages so the server can notify you ("New-message watcher").
 
 ```
 reader (panel / agent with a key)  ->  POST {MESSAGES_URL}/api/read | conversations | search
@@ -332,6 +336,39 @@ It only opens connections; it never listens. A newer connection for the same acc
 - Files: received files sit in clear under `msg/file/<YYYY-MM>/`, and a second file with the same name is stored as `name(1).ext`, `name(2).ext`, ... `wx extract` therefore looks in the message's month and its two neighbours, among the exact name and its `(N)` copies, and accepts only the copy whose md5 equals the one in the message (without an md5 in the message: the only copy whose size equals the message's size, or several byte-identical ones). A file nobody downloaded on this machine answers `not downloaded on the source machine`.
 - `search`: `wx search`. It accepts local calendar days only (`YYYY-MM-DD`, inclusive; RFC 3339 and unix seconds are rejected), so `since`/`until` are converted to the laptop's local day and the exact seconds are applied to the rows afterwards. Rows come newest first from wx and are answered ascending. Search rows have neither `sender_username` nor `local_id`: `id` is `<timestamp>:<10 hex of a hash of the row>`, `from` is `{id: "", name: <sender>}`, and `direction` is always `in` (unknown, not a claim).
 
+### New-message watcher
+
+Besides answering reads, `messages.py` reports new incoming messages to the server, which decides which become notifications (the rules live on the website's messages page: chats that notify, each important or normal, show the text, only when mentioned; keywords that always notify, such as a verification code; your names in groups). The bridge applies no rules.
+
+```
+wx watch --json --interval 1500     (child process of messages.py, thread "watch"; one JSON array per poll cycle with new messages)
+        |
+        v
+messages.py   drop the account's own messages -> one event per message
+        |
+        v
+POST {MESSAGES_URL}/api/bridge/event?channel=wechat&account=<wxid>   (same token as the other calls)
+   {"events": [{"conversation", "conversation_name", "group", "sender", "text", "sent_at"}]}
+        |
+        v
+messages service: keyword hit / listed chat -> one push per chat -> notification service
+```
+
+- Own messages are dropped as `notify.py` drops them: in a group, `sender_username` equals the own wxid (from `db_dir`); in a private chat, `sender` is filled (wx leaves it empty for the contact).
+- An event: `conversation` the chat's id, `conversation_name` the chat's name, `group`, `sender` (groups: the sender's name, else wxid; private chats: empty), `text` (wx's `content`, cut to 4,000 characters), `sent_at` (RFC 3339 from the timestamp; now when there is none). Names are cut to 200 characters; a row without a usable chat id is skipped.
+- One cycle's events go in one request (more than 100, or about 1.5 MiB, split into several). A 401 refreshes the token and retries once; any other failure is logged with its status and the cycle's events are dropped (no retry queue). The server answers 200 whatever it does with them, and 404 while it has no row for the account (the events stream creates it).
+- If `wx watch` exits it is restarted with exponential backoff (reset after 60 s of running). A failure anywhere in the watcher is logged and restarted; it never stops the bridge from answering reads.
+- `MESSAGES_WATCH=0` turns the watcher off. Logs carry counts only (`events: 2 new incoming of 3, 2 sent`), never text, names or ids.
+
+### Switching over from wx-notify
+
+wx-notify and the watcher can run together, but then a chat listed in both notifies twice. In order:
+
+1. Website, messages service: apply `apps/messages/migrations/004_notify.sql` to its database, set `MESSAGES_NOTIFY_URL` and `MESSAGES_NOTIFY_KEY` in its `.env` (the key minted by an admin account with `notification:push act-as`; see `apps/messages/readme.md` "Notifications") and deploy it. Until then the server accepts events and drops them.
+2. Website, messages page, the WeChat card's Notifications: add the chats of `notify.json` (`content: false` = "show the text" off, `mention_only` = "only when someone mentions me"), your names from `self_names`, and the keywords you want (a new account starts with 验证码, 校验码, verification code).
+3. Laptop: pull this checkout. `deploy.sh` restarts wx-messages, whose watcher is on unless `.env` says `MESSAGES_WATCH=0`; `journalctl --user -u wx-messages -f` shows `starting wx watch` and, per cycle with messages, an `events:` count line.
+4. Laptop: put `WX_NOTIFY=off` in `rss-bridge/.env` and run `rss-bridge/deploy.sh`: it stops and disables wx-notify and keeps it so on later deploys. Its unit link, `notify.py` and `notify.json` stay; removing the line and deploying again brings it back.
+
 ### Configuration
 
 Read from `.env` (real environment wins). Also uses `WX_BIN`, `AUTH_TOKEN_URL` and `SITE_URL` as above.
@@ -344,21 +381,25 @@ Read from `.env` (real environment wins). Also uses `WX_BIN`, `AUTH_TOKEN_URL` a
 | `MESSAGES_URL` | `{SITE_URL}/messages` | service origin plus path; set it to target a local server |
 | `MESSAGES_ACCOUNT` | the own wxid | account id declared to the server; default is derived from `db_dir` in `~/.wx-cli/config.json` (the path segment `<wxid>_<4 chars>` without the suffix) |
 | `MESSAGES_LABEL` | none | your name for the account, used only when the server creates the row |
+| `MESSAGES_WATCH` | on | the new-message watcher; `0`, `off`, `false` or `no` turn it off |
+| `WATCH_INTERVAL_MS` | `1500` | the watcher's `wx watch --interval` (shared with wx-notify); at least 100 |
 | `WX_BIN` | `wx` | wx binary |
 
 ### Setup and checks
 
 1. Mint a service key with scope `messages:bridge` at `/auth/account.html`, put it in `.env` as `MESSAGES_SERVICE_KEY`.
-2. `python messages.py --check` prints the urls, the account and the own wxid, runs `wx --version`, and exits 1 on problems.
+2. `python messages.py --check` prints the urls (the event url too), the account and the own wxid, whether the watcher is on, runs `wx --version`, and exits 1 on problems.
 3. `rss-bridge/deploy.sh` links and enables the systemd user unit `wx-messages.service` (restarted when `messages.py`, `bridge.py`, `.env` or the unit change); `rss-bridge/deploy.sh --check` reports it like the other units. File attachments need a `wx` built from this checkout (the `file_*` fields and `wx extract` of files): `deploy.sh` runs `cargo build --release` on every deploy and installs the binary when it changed, restarting the wx daemon, so a pull is enough; `deploy.sh --check` reports `needs a rebuild` while sources are newer than the build. The bridge runs `wx` per request, so it does not need a restart for a new `wx`. Logs: `journalctl --user -u wx-messages -f`; a healthy start logs `subscribed to message requests`.
 4. In the panel the account shows as connected while the bridge holds its connection.
 
-Logs carry the op, the result count and the duration, never message text, names or ids at INFO level.
+Logs carry the op, the result count and the duration, and the watcher's event counts, never message text, names or ids at INFO level.
 
 ### Privacy
 
 Message text, and the bytes of an asked attachment, pass through the website for the duration of one request and are not stored there. The service key decides who may read: a key with `messages:read` reaches only the conversations on the grants list you keep in the panel.
 
+The watcher sends every new incoming message's text to the messages service, which keeps none of it. A message that notifies becomes a notification, and the notification service stores each notification's title and content in its `notification_logs` table: turn "show the text" off for a chat whose text should not end up there (a keyword hit still shows its text).
+
 ### Tests
 
-`python -m unittest -v` (runs `test_messages.py` with a fake `wx` and an in-process fake server).
+`python -m unittest -v` (runs `test_messages.py` with a fake `wx`, whose `watch` prints invented cycles, and an in-process fake server).

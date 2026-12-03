@@ -6,6 +6,7 @@
 # PATH resolves to ~/.cargo/bin/wx, and this script rebuilds and restarts
 # whatever still runs old code (wx daemon, wx-rss-bridge, wx-notify, wx-messages). It also installs
 # itself as the checkout's post-merge hook, so `git pull` deploys (skip once: WX_NO_DEPLOY=1 git pull).
+# WX_NOTIFY=off in rss-bridge/.env keeps wx-notify stopped and disabled instead (its unit link stays).
 #
 #   rss-bridge/deploy.sh            deploy: build, link, restart what is stale
 #   rss-bridge/deploy.sh --pull     git pull --ff-only first, then deploy
@@ -237,9 +238,52 @@ service_section() {
   return 0
 }
 
+# service_off_section UNIT WHY: unit is stopped and disabled (its link stays, so
+# removing WHY and deploying again brings it back).
+service_off_section() {
+  local unit=$1 why=$2 clean=1
+  section "$unit"
+  if systemctl --user is-active -q "$unit" 2>/dev/null; then
+    clean=0
+    if [ $mode = check ]; then stale "running, though $why"
+    else systemctl --user stop "$unit" && fixed "stopped ($why)"; fi
+  fi
+  if systemctl --user is-enabled -q "$unit" 2>/dev/null; then
+    clean=0
+    if [ $mode = check ]; then stale "enabled, though $why"
+    else systemctl --user disable "$unit" && fixed "disabled ($why)"; fi
+  fi
+  [ $clean = 1 ] && ok "stopped and disabled: $why"
+  return 0
+}
+
+# env_value KEY: KEY in rss-bridge/.env, parsed the way the scripts parse it
+# (bridge.py parse_env_text), lower-cased; empty when unset.
+env_value() {
+  python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); from bridge import parse_env_text
+try: text = open(sys.argv[1] + "/.env", encoding="utf-8").read()
+except OSError: text = ""
+print(parse_env_text(text).get(sys.argv[2], "").strip().lower())' "$BRIDGE" "$1" 2>/dev/null || true
+}
+is_off() { case $1 in 0|off|false|no) return 0 ;; *) return 1 ;; esac; }
+
 service_section "$UNIT" "$BRIDGE/bridge.py" "$BRIDGE/.env" "$BRIDGE/$UNIT"
-service_section wx-notify.service "$BRIDGE/notify.py" "$BRIDGE/bridge.py" "$BRIDGE/.env"   "$BRIDGE/notify.json" "$BRIDGE/wx-notify.service"
+# wx-notify runs until the switch to the wx-messages watcher (README "Switching
+# over from wx-notify"): then WX_NOTIFY=off keeps it off across deploys.
+notify_off=0; is_off "$(env_value WX_NOTIFY)" && notify_off=1
+watch_on=1;   is_off "$(env_value MESSAGES_WATCH)" && watch_on=0
+if [ $notify_off = 1 ]; then
+  service_off_section wx-notify.service "WX_NOTIFY=off in .env"
+else
+  service_section wx-notify.service "$BRIDGE/notify.py" "$BRIDGE/bridge.py" "$BRIDGE/.env"   "$BRIDGE/notify.json" "$BRIDGE/wx-notify.service"
+fi
 service_section wx-messages.service "$BRIDGE/messages.py" "$BRIDGE/bridge.py" "$BRIDGE/.env" "$BRIDGE/wx-messages.service"
+if [ $watch_on = 1 ]; then
+  note "new-message watcher on (MESSAGES_WATCH=0 in .env turns it off)"
+  [ $notify_off = 0 ] && note "wx-notify runs too: a chat both list notifies twice (README \"Switching over from wx-notify\")"
+else
+  note "new-message watcher off (MESSAGES_WATCH in .env)"
+fi
 
 # ── git hook: pull = deploy ───────────────────────────────────────────────────
 section "post-merge hook"
